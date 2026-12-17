@@ -19,6 +19,7 @@ import { acceptStudioRuntimeMessage, postRuntimeControlMessage } from "../lib/ru
 import {
   parseMediaLoadFailure,
   RUNTIME_MEDIA_LOAD_FAILED,
+  RUNTIME_PROTOCOL_VERSION,
 } from "@hyperframes/core/runtime/protocol";
 import {
   parsePlaybackHealth,
@@ -46,6 +47,8 @@ export interface ClipManifestMessage {
 }
 
 interface PreviewMessage {
+  protocolVersion?: number;
+  capabilities?: string[];
   source?: string;
   type?: string;
   clips?: unknown;
@@ -138,6 +141,9 @@ function normalizeBridgeMessage(data: PreviewBridgeMessage): PreviewMessage {
           source: "hf-preview",
           type: "timeline",
           clips: data.clips,
+          // The isolated bridge carries the rational rate without the runtime envelope.
+          protocolVersion: RUNTIME_PROTOCOL_VERSION,
+          capabilities: [],
           fps: data.fps,
           durationInFrames: Number(data.durationInFrames || 0),
         };

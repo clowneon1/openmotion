@@ -4,7 +4,12 @@ import { applyTextPatch } from '../../../shared/text-patch';
 import type { OrderedTextEditOperation } from '../../../shared/ordered-text-edits';
 import { openTimelineSource, projectPendingStructure } from '../player/lib/peerTimeline';
 import { usePlayerStore } from '../player/store/playerStore';
-import { confirmedSource, observeSourceRead } from './confirmedTextSources';
+import { orderedEditFixture } from '../../tests/orderedEditFixture';
+import { readCurrentProjectSource } from './readCurrentProjectSource';
+import { buildProjectApiPath, optionalProjectSourceUrl } from './projectRouting';
+import { prefetchStudioApi } from './studioApiFetch';
+import { StudioFileConflictError } from './studioSaveDiagnostics';
+import { confirmedSource, forgetSource, observeSourceRead } from './confirmedTextSources';
 import { saveCloudTimeline, type TimelineFileEdit } from './cloudTimelineEdit';
 
 it('projects a split and deletion while an earlier move waits for its receipt, and batches the suffix in order', async () => {
@@ -159,4 +164,43 @@ it('keeps a multi-file receipt when a subsequent gesture supersedes just one of 
       [{ 'intro.html': { before: 'intro.html', after: 'intro.html++', version: 'v3' } }, { content: 'intro.html', version: 'v1' }],
     ]);
   } finally { release.resolve(); vi.unstubAllGlobals(); }
+});
+
+it.each(['none', 'before read', 'before commit'])('revalidates Show after eviction (peer edit: %s)', async timing => {
+  const project = 'visibility-' + timing.replaceAll(' ', '-'), path = 'index.html';
+  const source = '<div data-composition-id="main" data-duration="68"><div id="intro" data-hf-id="intro" data-start="0" data-duration="6" data-track-index="1"></div></div>';
+  let beforeCommit: (() => void) | undefined;
+  const server = orderedEditFixture(project, { [path]: source }, () => beforeCommit?.());
+  const version = (await server.getVersion(path))!;
+  const release = prefetchStudioApi(buildProjectApiPath(project, '/files/' + path));
+  const toggle = (enabled: boolean) => saveCloudTimeline(project, [{
+    path, command: {kind: 'setClipState', state: 'hidden', enabled, hfIds: ['intro']},
+  }], vi.fn(), vi.fn(), enabled ? 'Hide track 1' : 'Show track 1');
+  try {
+    // The SDK has already warmed the file, so opening the timeline uses a conditional read.
+    await readCurrentProjectSource(project, path, optionalProjectSourceUrl(project, path));
+    await readCurrentProjectSource(project, path);
+    await toggle(true);
+    expect(server.files[path]).toContain('data-hidden');
+    const hidden = await server.getVersion(path);
+    expect(hidden).not.toBe(version);
+    const show = toggle(false);
+    forgetSource(project, path);
+    if (timing !== 'none') {
+      const peer = server.files[path] + '<!-- peer edit -->';
+      if (timing === 'before read') server.replaceFile(path, peer);
+      else beforeCommit = () => server.replaceFile(path, peer);
+      await expect(show).rejects.toBeInstanceOf(StudioFileConflictError);
+      await expect(show).rejects.toMatchObject({ currentVersion: await server.getVersion(path) });
+      expect(server.packets).toHaveLength(timing === 'before read' ? 1 : 2);
+      expect(server.files[path]).toBe(peer);
+    } else {
+      await expect(show).resolves.toEqual([path]);
+      expect(server.packets[1]?.[0]?.files[0]?.baseVersion).toBe(hidden);
+      expect(server.files[path]).not.toContain('data-hidden');
+    }
+  } finally {
+    release();
+    vi.unstubAllGlobals();
+  }
 });
