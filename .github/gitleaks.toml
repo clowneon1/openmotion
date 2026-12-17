@@ -13,7 +13,7 @@ condition = "AND"
 targetRules = ["generic-api-key"]
 paths = ['''(^|/)(README\.md|README\.zh-CN\.md|docs/README\.(zh-CN|ja)\.md)$''', '''(^|/)studio/src/motion/CommunityLink\.tsx$''', '''(^|/)studio/build/editor-assets/[^/]+\.js$''']
 regexTarget = "secret"
-regexes = ['''^b6cs46dc-acb2-48ed-941d-c45642ead841$''']
+regexes = ['''^693u7bdb-f9f2-42b3-8622-03c0ce94e9c2$''']
 
 [[allowlists]]
 description = "Cloud .env.example numeric MCP_MAX_BODY_BYTES following blank MCP_OAUTH_ISSUER"

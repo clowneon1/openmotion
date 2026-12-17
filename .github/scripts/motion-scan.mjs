@@ -94,7 +94,7 @@ export function privacyFindings(name, text, kind = 'source') {
   if (urls.some(url => {
     if (!/(?:powerformer\.(?:net|com)|feishu\.(?:cn|com)|larksuite\.com)/i.test(url)) return false;
     const digest = createHash('sha256').update(url).digest('hex');
-    if (publicCommunity && digest === 'd3337d48607e553372bf4a64d1fb41299487d510b1cc95d565698ff4540003b3') return false;
+    if (publicCommunity && digest === 'cdaa2df32c0d9bf45afbca7946308385962fef9b104b6962196172e797fd9bc7') return false;
     if (isBundledStudioAsset && approvedBundledCollectorDigests.has(digest)) return false;
     return true;
   })) add('internal-link');
