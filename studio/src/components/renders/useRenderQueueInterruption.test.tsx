@@ -10,8 +10,10 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { StudioShellProvider, type StudioShellValue } from "../../contexts/StudioContext";
+import { RenderQueuePanel } from "./RenderQueuePanel";
 import { StudioHostContext } from "../../motion/StudioHost";
-import { mountRenderQueue, stubRenderFetch, type MountedQueue } from "./renderQueueTestHarness";
+import { mountRenderQueue, renderPosts, stubRenderFetch, type MountedQueue } from "./renderQueueTestHarness";
 import { setBrowserExportEnabled } from "./renderSettings";
 import { usePreviewIframeStore } from "../../player/store/previewIframeStore";
 import { usePlayerStore } from "../../player/store/playerStore";
@@ -19,6 +21,10 @@ import { RenderQueue, type StartRenderHandler } from "./RenderQueue";
 import type { RenderJob } from "./useRenderQueue";
 import {
   clearInterruptedBrowserExports,
+  forgetInterruptedBrowserExports,
+  interruptedBrowserExports,
+  recordInterruptedBrowserExport,
+  unannouncedBrowserExport,
   INTERRUPTED_BROWSER_EXPORT_MESSAGE,
 } from "./interruptedBrowserExports";
 
@@ -83,9 +89,13 @@ function preparePreview() {
   });
 }
 
+const account = { userId: "account-a", workspaceId: "workspace" };
+const options = { format: "webm", quality: "high", resolution: "landscape", fps: 60, engine: "browser", origin: "export_panel" } as const;
+let disconnect: () => void;
+
 async function startBrowserExport(queue: MountedQueue) {
   await act(async () => {
-    await queue.api().startRender({ format: "mp4", fps: 30, quality: "standard", engine: "browser", origin: "export_panel" });
+    await queue.api().startRender(options);
   });
   await vi.waitFor(() => expect(running).toHaveLength(1));
   act(() => running[0]!.onProgress({ progress: 51, stage: "Rendering" }));
@@ -93,6 +103,8 @@ async function startBrowserExport(queue: MountedQueue) {
 }
 
 beforeEach(() => {
+  disconnect = swr.connectSwrCache(false);
+  swr.setPrivateSwrIdentity(account);
   stubRenderFetch();
   preparePreview();
 });
@@ -104,6 +116,7 @@ afterEach(() => {
   running.length = 0;
   runIsolatedBrowserExportMock.mockClear();
   clearInterruptedBrowserExports();
+  disconnect();
   setBrowserExportEnabled(false);
   usePreviewIframeStore.getState().setIframe(null);
   document.head.querySelectorAll('meta[name="openmotion-preview-origin"]').forEach((el) => el.remove());
@@ -129,7 +142,7 @@ describe("browser export stopped by an editor remount", () => {
       progress: 51,
       interrupted: true,
       error: INTERRUPTED_BROWSER_EXPORT_MESSAGE,
-      retry: { format: "mp4", quality: "standard", fps: 30 },
+      retry: { format: "webm", quality: "high", fps: 60, resolution: "landscape", composition: "index.html" },
     });
     expect(second.api().isRendering).toBe(false);
     // The Export panel reopens once to show it, then stays as the user leaves it.
@@ -157,7 +170,7 @@ describe("browser export stopped by an editor remount", () => {
     expect(second.api().interruptedExport).toBeNull();
   });
 
-  it("forgets the stopped export once the user removes it or starts a new one", async () => {
+  it("forgets the stopped export once the user removes it", async () => {
     const first = mount();
     await startBrowserExport(first);
     first.unmount();
@@ -168,6 +181,7 @@ describe("browser export stopped by an editor remount", () => {
     await act(async () => {
       await second.api().deleteRender(job!.id);
     });
+    expect(second.api().interruptedExport).toBeNull();
     second.unmount();
 
     const third = mount();
@@ -175,17 +189,174 @@ describe("browser export stopped by an editor remount", () => {
     expect(third.api().jobs).toHaveLength(0);
   });
 
-  it("never shows another account's stopped export", async () => {
-    vi.spyOn(swr, "getPrivateSwrIdentity").mockReturnValue("account-a:workspace");
+  async function remountBeforeAccount() {
     const first = mount();
     await startBrowserExport(first);
     first.unmount();
+    disconnect();
+    disconnect = swr.connectSwrCache(false);
+    return mount();
+  }
 
-    vi.spyOn(swr, "getPrivateSwrIdentity").mockReturnValue("account-b:workspace");
-    const second = mount();
-    await act(async () => {});
-    expect(second.api().jobs).toHaveLength(0);
+  it("waits for the same verified account on a fresh mounted cache", async () => {
+    const second = await remountBeforeAccount();
+    expect(second.api().jobs).toEqual([]);
     expect(second.api().interruptedExport).toBeNull();
+    act(() => { swr.setPrivateSwrIdentity(account); });
+    expect(second.api().jobs).toHaveLength(1);
+    expect(second.api().interruptedExport).toBe(second.api().jobs[0]!.id);
+  });
+
+  it.each(["logout", "unauthorized", "switch", "anonymous"] as const)(
+    "retires stopped jobs on %s even between editor mounts", async reason => {
+      const second = await remountBeforeAccount();
+      second.unmount();
+      if (reason === "anonymous") swr.setPrivateSwrIdentity(null);
+      else if (reason === "switch") swr.setPrivateSwrIdentity({ ...account, workspaceId: "other" });
+      else swr.clearPrivateSwrCache(reason);
+      swr.setPrivateSwrIdentity(account);
+      expect(mount().api().jobs).toEqual([]);
+    },
+  );
+
+  it.each(["logout", "unauthorized", "switch"] as const)(
+    "aborts without recording a running export on %s", async reason => {
+      const first = mount();
+      await startBrowserExport(first);
+      act(() => {
+        if (reason === "switch") swr.setPrivateSwrIdentity({ userId: "account-b" });
+        else swr.clearPrivateSwrCache(reason);
+      });
+      expect(running[0]!.signal.aborted).toBe(true);
+      expect(first.api().interruptedExport).toBeNull();
+      expect(first.api().jobs).toEqual([]);
+      act(() => { swr.setPrivateSwrIdentity(account); });
+      expect(first.api().jobs).toEqual([]);
+    },
+  );
+
+  it("cannot write back a retired task if unmount races a 401", async () => {
+    const first = mount();
+    await startBrowserExport(first);
+    act(() => {
+      swr.clearPrivateSwrCache("unauthorized");
+      first.unmount();
+    });
+    swr.setPrivateSwrIdentity(account);
+    expect(mount().api().jobs).toEqual([]);
+  });
+
+  it("does not recover an unscoped attempt", async () => {
+    swr.setPrivateSwrIdentity(null);
+    const first = mount();
+    await startBrowserExport(first);
+    first.unmount();
+    expect(mount().api().jobs).toEqual([]);
+    act(() => { swr.setPrivateSwrIdentity(account); });
+    expect(mount().api().jobs).toEqual([]);
+  });
+
+  it.each(["complete", "failed"] as const)("does not reclassify a %s export", async status => {
+    if (status === "complete") runIsolatedBrowserExportMock.mockResolvedValueOnce({ blobUrl: "blob:fixture", durationMs: 1 });
+    else runIsolatedBrowserExportMock.mockRejectedValueOnce(new Error("Encoder failed"));
+    const first = mount();
+    await act(async () => { await first.api().startRender(options); });
+    await vi.waitFor(() => expect(first.api().jobs[0]?.status).toBe(status));
+    first.unmount();
+    expect(mount().api().jobs).toEqual([]);
+  });
+
+  it.each(["browser", "server", "hide"] as const)("removes the old row and notice on %s", async action => {
+    const first = mount();
+    await startBrowserExport(first);
+    first.unmount();
+    const next = mount();
+    expect(next.api().jobs[0]?.interrupted).toBe(true);
+    await act(async () => {
+      if (action === "hide") next.api().clearCompleted();
+      else await next.api().startRender({ ...options, engine: action });
+    });
+    expect(next.api().interruptedExport).toBeNull();
+    expect(next.api().jobs.some(job => job.interrupted)).toBe(false);
+    if (action !== "hide") expect(next.api().jobs[0]?.status).toBe("rendering");
+    if (action === "browser") await act(async () => { await next.api().cancelRender(next.api().jobs[0]!.id); });
+    next.unmount();
+    expect(mount().api().jobs).toEqual([]);
+  });
+
+  it("blocks two starts before React flushes the queue", async () => {
+    const first = mount();
+    await act(async () => { await Promise.all([first.api().startRender(options), first.api().startRender(options)]); });
+    expect(runIsolatedBrowserExportMock).toHaveBeenCalledTimes(1);
+    expect(first.api().jobs).toHaveLength(1);
+  });
+
+  it.each(["unmount", "logout"])("ignores a start held by pending saves across %s", async boundary => {
+    const first = mount();
+    const start = first.api().startRender;
+    if (boundary === "logout") act(() => swr.clearPrivateSwrCache("logout"));
+    else first.unmount();
+    await act(async () => { await start(options); });
+    expect(runIsolatedBrowserExportMock).not.toHaveBeenCalled();
+  });
+
+  it("does not send a stale panel browser request to the server", async () => {
+    const fetchMock = stubRenderFetch();
+    const first = mount();
+    await act(async () => { await first.api().startRender({ ...options, composition: "other.html" }); });
+    expect(renderPosts(fetchMock)).toHaveLength(0);
+    expect(runIsolatedBrowserExportMock).not.toHaveBeenCalled();
+  });
+
+  it("aborts a project switch in place without announcing a remount on return", async () => {
+    const activeComp = { current: "index.html" };
+    let queue!: ReturnType<typeof useRenderQueue>;
+    function Harness({ projectId }: { projectId: string }) {
+      queue = useRenderQueue(projectId, activeComp);
+      return null;
+    }
+    root = createRoot(document.createElement("div"));
+    const show = (projectId: string) => act(async () => { root?.render(<Harness projectId={projectId} />); });
+    await show("demo");
+    await act(async () => { await queue.startRender(options); });
+    await show("other");
+    expect(running[0]!.signal.aborted).toBe(true);
+    expect(queue.jobs).toEqual([]);
+    await show("demo");
+    expect(queue.jobs).toEqual([]);
+    expect(queue.interruptedExport).toBeNull();
+  });
+
+  it("only forgets a matching account's stopped jobs", async () => {
+    const first = mount();
+    await startBrowserExport(first);
+    first.unmount();
+    forgetInterruptedBrowserExports("demo", "account-b:workspace");
+    expect(interruptedBrowserExports("demo", null)).toEqual([]);
+    expect(interruptedBrowserExports("demo", "account-b:workspace")).toEqual([]);
+    expect(interruptedBrowserExports("demo", swr.getPrivateSwrIdentity())).toHaveLength(1);
+  });
+
+  it("keeps the newest ten, isolates projects, announces the batch once and expires at six hours", () => {
+    const scope = swr.getPrivateSwrIdentity();
+    const now = Date.now();
+    for (let i = 0; i < 11; i++) {
+      recordInterruptedBrowserExport({
+        projectId: i === 1 ? "other" : "demo", scope,
+        job: { id: String(i), filename: "fixture.webm", createdAt: now, progress: 10 },
+        retry: { ...options, composition: "index.html" },
+      });
+    }
+    const first = mount();
+    expect(first.api().jobs).toHaveLength(9);
+    expect(first.api().interruptedExport).toBe("10");
+    act(() => first.api().acknowledgeInterruptedExport("10"));
+    first.unmount();
+    expect(mount().api().interruptedExport).toBeNull();
+    expect(unannouncedBrowserExport("other", scope)).toBe("1");
+    vi.spyOn(Date, "now").mockReturnValue(now + 6 * 60 * 60 * 1000);
+    expect(unannouncedBrowserExport("other", scope)).toBeNull();
+    expect(interruptedBrowserExports("demo", scope)).toEqual([]);
   });
 });
 
@@ -195,14 +366,14 @@ describe("retry action for an interrupted browser export", () => {
     browserLocal: true,
     status: "failed",
     progress: 51,
-    filename: "Figma.mp4",
+    filename: "demo.webm",
     createdAt: 1,
     interrupted: true,
     error: INTERRUPTED_BROWSER_EXPORT_MESSAGE,
-    retry: { format: "mp4", quality: "standard", fps: 30, resolution: undefined },
+    retry: { format: "webm", quality: "high", fps: 60, resolution: "landscape", composition: "index.html" },
   };
 
-  function renderQueue(jobs: RenderJob[], onStartRender: StartRenderHandler, isRendering = false) {
+  function renderQueue(jobs: RenderJob[], onStartRender: StartRenderHandler, canBrowserExport = true) {
     const host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
@@ -215,7 +386,8 @@ describe("retry action for an interrupted browser export", () => {
             onDelete={vi.fn()}
             onClearCompleted={vi.fn()}
             onStartRender={onStartRender}
-            isRendering={isRendering}
+            isRendering={false}
+            canBrowserExport={canBrowserExport}
             compositionDimensions={{ width: 1280, height: 720 }}
             ffmpeg={{ ok: true, mode: "remote-worker" }}
             ffmpegChecking={false}
@@ -230,12 +402,56 @@ describe("retry action for an interrupted browser export", () => {
   const retryButton = (host: HTMLElement) =>
     [...host.querySelectorAll("button")].find((button) => button.textContent === "Export again");
 
-  it("starts the same browser export again", () => {
-    const onStartRender = vi.fn<StartRenderHandler>();
+  it("queues one browser attempt from the panel after saves and replaces the interrupted scene", async () => {
+    const scene = "compositions/title.html";
+    const saves = Promise.withResolvers<void>();
+    const waitForPendingDomEditSaves = vi.fn(() => saves.promise);
+    const first = mountRenderQueue(useRenderQueue, "demo", scene);
+    try {
+      await startBrowserExport(first);
+    } finally {
+      first.unmount();
+    }
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    const activeComp = { current: scene };
+    function Panel() {
+      const renderQueue = useRenderQueue("demo", activeComp);
+      const shell = { projectId: "demo", activeCompPath: scene, waitForPendingDomEditSaves, renderQueue } as StudioShellValue;
+      return <StudioShellProvider value={shell}><RenderQueuePanel /></StudioShellProvider>;
+    }
+    await act(async () => { root?.render(<Panel />); });
+    const button = retryButton(host)!;
+    act(() => { button.click(); button.click(); });
+    expect(waitForPendingDomEditSaves).toHaveBeenCalledTimes(1);
+    expect(running).toHaveLength(1);
+    await act(async () => { saves.resolve(); });
+    expect(running).toHaveLength(2);
+    expect(running[1]).toMatchObject({
+      activeCompPath: scene, format: "webm", quality: "high", resolution: "landscape", fps: 60,
+    });
+    expect(host.textContent).not.toContain(INTERRUPTED_BROWSER_EXPORT_MESSAGE);
+  });
+
+  it("locks retry while saves are pending and reuses non-default settings", async () => {
+    const saves = Promise.withResolvers<void>();
+    const onStartRender = vi.fn<StartRenderHandler>(() => saves.promise);
     const host = renderQueue([interrupted], onStartRender);
     expect(host.textContent).toContain(INTERRUPTED_BROWSER_EXPORT_MESSAGE);
-    act(() => retryButton(host)!.click());
-    expect(onStartRender).toHaveBeenCalledExactlyOnceWith("mp4", "standard", "auto", 30, undefined, undefined, "browser");
+    const button = retryButton(host)!;
+    act(() => { button.click(); button.click(); });
+    await act(async () => { saves.resolve(); });
+    expect(onStartRender).toHaveBeenCalledExactlyOnceWith("webm", "high", "landscape", 60, undefined, undefined, "browser");
+  });
+
+  it("withholds retry when the selected scene is not open", () => {
+    expect(retryButton(renderQueue([interrupted], vi.fn(), false))).toBeUndefined();
+  });
+
+  it("withholds retry when another scene is now open", () => {
+    const other = { ...interrupted, retry: { ...interrupted.retry, composition: "other.html" } };
+    expect(retryButton(renderQueue([other], vi.fn()))).toBeUndefined();
   });
 
   it("offers no retry for an ordinary failure", () => {

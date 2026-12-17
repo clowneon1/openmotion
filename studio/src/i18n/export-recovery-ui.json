@@ -26,7 +26,7 @@
     "No matching task was found. Copy diagnostics, then reload the editor before exporting again.": "未找到对应任务。请先复制诊断，再刷新编辑器后重新导出。",
     "No matching task was found. Copy diagnostics, remove this record, or start a new export.": "未找到对应任务。可复制诊断、移除该记录或直接发起新导出。",
     "Reload editor": "刷新编辑器",
-    "Browser export stopped because the editor reloaded. No file was saved. Export again to retry.": "编辑器重新加载，浏览器导出已中止，未生成文件。请点击「再次导出」重试。",
+    "Browser export was interrupted. No file was saved. Select the original scene and export again.": "浏览器导出中断，未生成文件。请选择原场景后再次导出。",
     "Export again": "再次导出"
   },
   "ja": {
@@ -56,7 +56,7 @@
     "No matching task was found. Copy diagnostics, then reload the editor before exporting again.": "対応するタスクが見つかりません。診断情報をコピーし、エディターを再読み込みしてから再度書き出してください。",
     "No matching task was found. Copy diagnostics, remove this record, or start a new export.": "対応するタスクが見つかりません。診断情報をコピーするか、この記録を削除して新しい書き出しを開始してください。",
     "Reload editor": "エディターを再読み込み",
-    "Browser export stopped because the editor reloaded. No file was saved. Export again to retry.": "エディターが再読み込みされたため、ブラウザー書き出しが停止しました。ファイルは保存されていません。もう一度書き出して再試行してください。",
+    "Browser export was interrupted. No file was saved. Select the original scene and export again.": "ブラウザーでの書き出しが中断され、ファイルは保存されませんでした。元のシーンを選んでもう一度書き出してください。",
     "Export again": "もう一度書き出す"
   },
   "ko": {
@@ -86,7 +86,7 @@
     "No matching task was found. Copy diagnostics, then reload the editor before exporting again.": "일치하는 작업을 찾지 못했습니다. 진단 정보를 복사한 다음 편집기를 새로고침하고 다시 내보내세요.",
     "No matching task was found. Copy diagnostics, remove this record, or start a new export.": "일치하는 작업을 찾지 못했습니다. 진단 정보를 복사하거나 이 기록을 제거하고 새 내보내기를 시작하세요.",
     "Reload editor": "편집기 새로고침",
-    "Browser export stopped because the editor reloaded. No file was saved. Export again to retry.": "편집기가 다시 로드되어 브라우저 내보내기가 중지되었습니다. 파일이 저장되지 않았습니다. 다시 내보내기로 재시도하세요.",
+    "Browser export was interrupted. No file was saved. Select the original scene and export again.": "브라우저 내보내기가 중단되어 파일이 저장되지 않았습니다. 원래 장면을 선택하고 다시 내보내세요.",
     "Export again": "다시 내보내기"
   },
   "de": {
@@ -116,7 +116,7 @@
     "No matching task was found. Copy diagnostics, then reload the editor before exporting again.": "Kein passender Auftrag gefunden. Kopieren Sie die Diagnosedaten und laden Sie den Editor vor einem neuen Export neu.",
     "No matching task was found. Copy diagnostics, remove this record, or start a new export.": "Kein passender Auftrag gefunden. Kopieren Sie die Diagnosedaten, entfernen Sie diesen Eintrag oder starten Sie einen neuen Export.",
     "Reload editor": "Editor neu laden",
-    "Browser export stopped because the editor reloaded. No file was saved. Export again to retry.": "Der Browser-Export wurde angehalten, weil der Editor neu geladen wurde. Es wurde keine Datei gespeichert. Exportiere erneut, um es noch einmal zu versuchen.",
+    "Browser export was interrupted. No file was saved. Select the original scene and export again.": "Der Browser-Export wurde unterbrochen. Es wurde keine Datei gespeichert. Wähle die ursprüngliche Szene aus und exportiere erneut.",
     "Export again": "Erneut exportieren"
   },
   "fr": {
@@ -146,7 +146,7 @@
     "No matching task was found. Copy diagnostics, then reload the editor before exporting again.": "Aucune tâche correspondante trouvée. Copiez les diagnostics, puis rechargez l’éditeur avant de réexporter.",
     "No matching task was found. Copy diagnostics, remove this record, or start a new export.": "Aucune tâche correspondante trouvée. Copiez les diagnostics, supprimez cet enregistrement ou lancez une nouvelle exportation.",
     "Reload editor": "Recharger l’éditeur",
-    "Browser export stopped because the editor reloaded. No file was saved. Export again to retry.": "L’export navigateur s’est arrêté car l’éditeur a été rechargé. Aucun fichier n’a été enregistré. Exportez à nouveau pour réessayer.",
+    "Browser export was interrupted. No file was saved. Select the original scene and export again.": "Exportation interrompue dans le navigateur. Aucun fichier n’a été enregistré. Sélectionnez la scène d’origine et exportez à nouveau.",
     "Export again": "Exporter à nouveau"
   },
   "ru": {
@@ -176,7 +176,7 @@
     "No matching task was found. Copy diagnostics, then reload the editor before exporting again.": "Соответствующая задача не найдена. Скопируйте диагностику и перезагрузите редактор перед повторным экспортом.",
     "No matching task was found. Copy diagnostics, remove this record, or start a new export.": "Соответствующая задача не найдена. Скопируйте диагностику, удалите эту запись или запустите новый экспорт.",
     "Reload editor": "Перезагрузить редактор",
-    "Browser export stopped because the editor reloaded. No file was saved. Export again to retry.": "Экспорт в браузере остановлен, потому что редактор перезагрузился. Файл не сохранён. Экспортируйте ещё раз, чтобы повторить попытку.",
+    "Browser export was interrupted. No file was saved. Select the original scene and export again.": "Экспорт в браузере прерван. Файл не сохранён. Выберите исходную сцену и повторите экспорт.",
     "Export again": "Экспортировать снова"
   },
   "es": {
@@ -206,7 +206,7 @@
     "No matching task was found. Copy diagnostics, then reload the editor before exporting again.": "No se encontró la tarea correspondiente. Copia el diagnóstico y recarga el editor antes de volver a exportar.",
     "No matching task was found. Copy diagnostics, remove this record, or start a new export.": "No se encontró la tarea correspondiente. Copia el diagnóstico, elimina este registro o inicia una nueva exportación.",
     "Reload editor": "Recargar editor",
-    "Browser export stopped because the editor reloaded. No file was saved. Export again to retry.": "La exportación en el navegador se detuvo porque el editor se recargó. No se guardó ningún archivo. Exporta de nuevo para reintentarlo.",
+    "Browser export was interrupted. No file was saved. Select the original scene and export again.": "Se interrumpió la exportación en el navegador. No se guardó ningún archivo. Selecciona la escena original y vuelve a exportar.",
     "Export again": "Exportar de nuevo"
   },
   "pt-BR": {
@@ -236,7 +236,7 @@
     "No matching task was found. Copy diagnostics, then reload the editor before exporting again.": "Nenhuma tarefa correspondente foi encontrada. Copie o diagnóstico e recarregue o editor antes de exportar novamente.",
     "No matching task was found. Copy diagnostics, remove this record, or start a new export.": "Nenhuma tarefa correspondente foi encontrada. Copie o diagnóstico, remova este registro ou inicie uma nova exportação.",
     "Reload editor": "Recarregar editor",
-    "Browser export stopped because the editor reloaded. No file was saved. Export again to retry.": "A exportação no navegador parou porque o editor foi recarregado. Nenhum arquivo foi salvo. Exporte novamente para tentar de novo.",
+    "Browser export was interrupted. No file was saved. Select the original scene and export again.": "A exportação no navegador foi interrompida. Nenhum arquivo foi salvo. Selecione a cena original e exporte novamente.",
     "Export again": "Exportar novamente"
   },
   "it": {
@@ -266,7 +266,7 @@
     "No matching task was found. Copy diagnostics, then reload the editor before exporting again.": "Nessun lavoro corrispondente trovato. Copia la diagnostica e ricarica l’editor prima di esportare di nuovo.",
     "No matching task was found. Copy diagnostics, remove this record, or start a new export.": "Nessun lavoro corrispondente trovato. Copia la diagnostica, rimuovi questo elemento o avvia una nuova esportazione.",
     "Reload editor": "Ricarica editor",
-    "Browser export stopped because the editor reloaded. No file was saved. Export again to retry.": "L’esportazione nel browser si è interrotta perché l’editor è stato ricaricato. Nessun file è stato salvato. Esporta di nuovo per riprovare.",
+    "Browser export was interrupted. No file was saved. Select the original scene and export again.": "L’esportazione nel browser è stata interrotta. Nessun file è stato salvato. Seleziona la scena originale ed esporta di nuovo.",
     "Export again": "Esporta di nuovo"
   },
   "tr": {
@@ -296,7 +296,7 @@
     "No matching task was found. Copy diagnostics, then reload the editor before exporting again.": "Eşleşen görev bulunamadı. Tanılama bilgilerini kopyalayın, ardından yeniden dışa aktarmadan önce düzenleyiciyi yenileyin.",
     "No matching task was found. Copy diagnostics, remove this record, or start a new export.": "Eşleşen görev bulunamadı. Tanılama bilgilerini kopyalayın, bu kaydı kaldırın veya yeni bir dışa aktarma başlatın.",
     "Reload editor": "Düzenleyiciyi yenile",
-    "Browser export stopped because the editor reloaded. No file was saved. Export again to retry.": "Düzenleyici yeniden yüklendiği için tarayıcı dışa aktarımı durdu. Dosya kaydedilmedi. Yeniden denemek için tekrar dışa aktarın.",
+    "Browser export was interrupted. No file was saved. Select the original scene and export again.": "Tarayıcıda dışa aktarım kesildi. Dosya kaydedilmedi. İlk sahneyi seçip yeniden dışa aktarın.",
     "Export again": "Tekrar dışa aktar"
   }
 }

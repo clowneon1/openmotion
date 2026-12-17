@@ -1,25 +1,14 @@
+import { subscribePrivateSwrIdentity } from "../../motion/swrCache";
 import type { RenderJob, StartRenderOptions } from "./useRenderQueue";
 
-/**
- * Browser export runs inside the mounted editor: it captures the live preview
- * iframe and encodes in this document. When the host remounts the editor (for
- * example after it rechecks the sign-in), the running export cannot survive.
- * Until now it was aborted silently and the queue came back empty, so the user
- * saw the Export panel vanish with no file and no reason.
- *
- * This registry lives at module scope, so it outlives an editor remount in the
- * same document. It records the attempts that were stopped by the remount and
- * the settings they ran with; the remounted queue shows them as failed rows
- * with a retry action and reopens the Export panel once.
- */
 export const INTERRUPTED_BROWSER_EXPORT_MESSAGE =
-  "Browser export stopped because the editor reloaded. No file was saved. Export again to retry.";
+  "Browser export was interrupted. No file was saved. Select the original scene and export again.";
 
-export type BrowserExportRetry = Pick<StartRenderOptions, "format" | "quality" | "fps" | "resolution">;
+export type BrowserExportRetry = Pick<StartRenderOptions, "format" | "quality" | "fps" | "resolution"> & { composition: string };
 
 type Interrupted = {
   projectId: string;
-  scope: string | null;
+  scope: string;
   job: RenderJob;
   announced: boolean;
 };
@@ -27,6 +16,11 @@ type Interrupted = {
 const MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const MAX_ENTRIES = 10;
 let entries: Interrupted[] = [];
+
+// Keep same-account attempts across editor mounts, including the gap before getAccount resolves.
+subscribePrivateSwrIdentity(scope => {
+  entries = entries.filter(entry => entry.scope === scope);
+});
 
 function prune(now = Date.now()) {
   entries = entries.filter(entry => now - entry.job.createdAt < MAX_AGE_MS).slice(-MAX_ENTRIES);
@@ -38,8 +32,8 @@ export function recordInterruptedBrowserExport(input: {
   job: Pick<RenderJob, "id" | "requestId" | "filename" | "createdAt" | "progress" | "settings">;
   retry: BrowserExportRetry;
 }): void {
-  prune();
-  entries = entries.filter(entry => entry.job.id !== input.job.id);
+  if (!input.scope) return;
+  forgetInterruptedBrowserExports(input.projectId, input.scope, [input.job.id]);
   entries.push({
     projectId: input.projectId,
     scope: input.scope,
@@ -61,9 +55,8 @@ export function recordInterruptedBrowserExport(input: {
   prune();
 }
 
-/** Identity must match when both sides know it; another account never sees the row. */
 function visible(entry: Interrupted, projectId: string, scope: string | null) {
-  return entry.projectId === projectId && (entry.scope === null || scope === null || entry.scope === scope);
+  return entry.projectId === projectId && entry.scope === scope;
 }
 
 export function interruptedBrowserExports(projectId: string, scope: string | null): RenderJob[] {
@@ -73,16 +66,17 @@ export function interruptedBrowserExports(projectId: string, scope: string | nul
 
 /** The newest stopped export the user has not been shown yet, if any. */
 export function unannouncedBrowserExport(projectId: string, scope: string | null): string | null {
+  prune();
   return entries.filter(entry => !entry.announced && visible(entry, projectId, scope)).at(-1)?.job.id ?? null;
 }
 
-export function announceInterruptedBrowserExport(jobId: string): void {
-  for (const entry of entries) if (entry.job.id === jobId) entry.announced = true;
+export function announceInterruptedBrowserExports(projectId: string, scope: string | null): void {
+  for (const entry of entries) if (visible(entry, projectId, scope)) entry.announced = true;
 }
 
-export function forgetInterruptedBrowserExports(projectId: string, jobIds?: Iterable<string>): void {
+export function forgetInterruptedBrowserExports(projectId: string, scope: string | null, jobIds?: Iterable<string>): void {
   const ids = jobIds ? new Set(jobIds) : null;
-  entries = entries.filter(entry => entry.projectId !== projectId || (ids !== null && !ids.has(entry.job.id)));
+  entries = entries.filter(entry => !visible(entry, projectId, scope) || (ids !== null && !ids.has(entry.job.id)));
 }
 
 export function clearInterruptedBrowserExports(): void {

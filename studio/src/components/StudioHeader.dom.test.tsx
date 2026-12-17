@@ -8,6 +8,7 @@ import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { buttonSizes, buttonVariants } from "open-design-ui/button";
+import { StudioHostContext } from "../motion/StudioHost";
 import { isTypingTarget } from "../utils/typingTarget";
 import { shouldIgnorePlaybackShortcutTarget } from "../player/lib/playbackShortcuts";
 
@@ -19,7 +20,15 @@ const editHistory = {
   undoLabel: undefined as string | undefined,
   redoLabel: undefined as string | undefined,
 };
-const renderQueue = { isRendering: false, ffmpegMissing: false };
+const renderQueue = {
+  isRendering: false, ffmpegMissing: false, interruptedExport: null as string | null,
+  acknowledgeInterruptedExport: vi.fn(() => { renderQueue.interruptedExport = null; }),
+};
+
+vi.mock("./renders/ExportDialog", () => ({
+  ExportDialog: ({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) =>
+    open ? <div role="dialog" onClick={() => onOpenChange(false)} /> : null,
+}));
 
 vi.mock("../contexts/StudioContext", () => ({
   useStudioShellContext: () => ({
@@ -54,6 +63,8 @@ beforeEach(() => {
   editHistory.undoLabel = undefined;
   editHistory.redoLabel = undefined;
   renderQueue.isRendering = false;
+  renderQueue.interruptedExport = null;
+  renderQueue.acknowledgeInterruptedExport.mockClear();
 });
 
 afterEach(() => {
@@ -66,7 +77,7 @@ afterEach(() => {
 });
 
 function mount(
-  props: { inspectorButtonActive?: boolean; themeToggle?: boolean } = {},
+  props: { inspectorButtonActive?: boolean; themeToggle?: boolean; mvpEditor?: boolean } = {},
 ): HTMLElement {
   const host = document.createElement("div");
   document.body.append(host);
@@ -84,7 +95,9 @@ function mount(
   );
   act(() =>
     root.render(
-      props.themeToggle ? (
+      props.mvpEditor !== undefined ? (
+        <StudioHostContext.Provider value={{ mvpEditor: props.mvpEditor }}>{header}</StudioHostContext.Provider>
+      ) : props.themeToggle ? (
         <ShowThemeToggle.Provider value>{header}</ShowThemeToggle.Provider>
       ) : (
         header
@@ -202,4 +215,20 @@ it("shows no theme toggle and leaves the host's data-theme alone when embedded",
 
 it("shows the theme toggle in Studio's own app", () => {
   expect(mount({ themeToggle: true }).querySelector('[aria-label^="Switch to"]')).not.toBeNull();
+});
+
+it("opens export once for an interruption and respects dismissal", () => {
+  renderQueue.interruptedExport = "stopped";
+  const host = mount({ mvpEditor: true });
+  expect(renderQueue.acknowledgeInterruptedExport).toHaveBeenCalledExactlyOnceWith("stopped");
+  act(() => query(host, '[role="dialog"]').click());
+  expect(host.querySelector('[role="dialog"]')).toBeNull();
+  expect(renderQueue.acknowledgeInterruptedExport).toHaveBeenCalledTimes(1);
+});
+
+it("leaves the embedded editor's panel alone", () => {
+  renderQueue.interruptedExport = "stopped";
+  const host = mount({ mvpEditor: false });
+  expect(host.querySelector('[role="dialog"]')).toBeNull();
+  expect(renderQueue.acknowledgeInterruptedExport).not.toHaveBeenCalled();
 });
