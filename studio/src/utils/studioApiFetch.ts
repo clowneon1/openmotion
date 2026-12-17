@@ -61,9 +61,17 @@ export function prefetchStudioApi(input: string): () => void {
 export async function studioApiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const target = typeof input === "string" ? studioRequestUrl(input, init?.method) : input;
   const read = () => diagnosticFetch(target, { ...init, credentials: studioApiCredentials() });
-  if (typeof target !== "string" || init?.method || init?.headers || init?.body) return read();
+  if (typeof target !== "string" || init?.method || init?.body) return read();
   const early = prefetched.get(target);
   if (!early) return read();
+  if (init?.headers) {
+    // A conditional source read supersedes the bootstrap even if a later edit evicts the validated file.
+    if (new Headers(init.headers).has("If-None-Match")) {
+      prefetched.delete(target);
+      early.controller.abort();
+    }
+    return read();
+  }
   const signal = init?.signal;
   signal?.throwIfAborted();
   prefetched.delete(target);
