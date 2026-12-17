@@ -63,7 +63,9 @@ export function subscribePrivateCacheInvalidation(listener: () => void): () => v
 // A confirmed identity (including signed-out) differs from a mounted cache disconnect.
 export function subscribePrivateSwrIdentity(listener: (scope: string | null) => void): () => void {
   identityListeners.add(listener);
-  return () => { identityListeners.delete(listener); };
+  return () => {
+    identityListeners.delete(listener);
+  };
 }
 
 function publishIdentity(scope: string | null): void {
@@ -225,6 +227,7 @@ export function setPrivateSwrIdentity(
   const workspacePart = identity?.workspaceId?.trim() || "";
   const nextScope = userPart ? `${userPart}:${workspacePart}` : null;
   const currentScope = getPrivateSwrIdentity();
+  cache.privateScope = nextScope;
   publishIdentity(nextScope);
   // Another tab may have already published exactly the identity this request verified,
   // while its storage event is still queued. Adopt it without purging or echoing it.
@@ -236,13 +239,11 @@ export function setPrivateSwrIdentity(
     !observed.signedOut &&
     observed.scope === nextScope
   ) {
-    cache.privateScope = nextScope;
     lastAccountChange = raw;
     invalidatePrivateCaches(true);
     return true;
   }
   if (currentScope === nextScope) return false;
-  cache.privateScope = nextScope;
   invalidatePrivateCaches();
   persistAccountChange(nextScope, false);
   return true;
@@ -364,8 +365,8 @@ export function clearPrivateSwrCache(
   reason: "transition" | "logout" | "unauthorized" = "transition",
 ): void {
   const hadScope = getPrivateSwrIdentity() !== null;
-  publishIdentity(null);
   cache.privateScope = null;
+  publishIdentity(null);
   invalidatePrivateCaches();
   if (reason !== "unauthorized" || hadScope) persistAccountChange(null, reason === "logout");
   // The receiving tabs already reconcile their account and editor; the tab that
@@ -397,9 +398,9 @@ function handleCrossTabStorage(event: StorageEvent): void {
   const nextScope = change ? change.scope : persistedScope();
   const scopeChanged = cache.privateScope !== nextScope;
   if (!scopeChanged && !markerChanged && event.key !== null) return;
-  publishIdentity(nextScope);
   cache.privateScope = nextScope;
   lastAccountChange = marker;
+  publishIdentity(nextScope);
   invalidatePrivateCaches(true);
   notifyAccountBoundary(nextScope === null && change?.signedOut === true);
 }
