@@ -1,6 +1,9 @@
 // @vitest-environment happy-dom
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { connectServiceBase } from "../../../shared/motion-service-url";
+import { buildProjectApiPath } from "../utils/projectRouting";
+import { resolveOriginalPreviewMediaUrl } from "./browserExportPreflight";
 import type { KeyframeCacheEntry } from "../player/store/keyframeSlice";
 import type { TimelineElement } from "../player/store/timelineElement";
 import { clearSharedPreviewGrantsForTest } from "../player/lib/previewLease";
@@ -103,7 +106,7 @@ describe("runIsolatedBrowserExport bridge orchestration", () => {
     return fetchMock;
   }
 
-  it.each(["load", "handshake", "retry", "timeout"])("settles isolated export and cleans up after %s", async (boot) => {
+  it.each(["load", "mounted", "handshake", "retry", "timeout"])("settles isolated export and cleans up after %s", async (boot) => {
     const retries = boot === "retry" || boot === "timeout";
     if (retries) vi.useFakeTimers();
     setupPreviewTokenFetch("pt-isolated-1");
@@ -263,6 +266,21 @@ describe("runIsolatedBrowserExport bridge orchestration", () => {
       ["el-1", { format: "gsap", keyframes: [{ percentage: 0, properties: { opacity: 0 } }] }],
     ]);
 
+    const mount = "/motion/_svc";
+    const audio = buildProjectApiPath("demo", "/preview/assets/original-audio.m4a?v=2#part");
+    const disconnect = connectServiceBase(boot === "mounted" ? mount : "");
+    onTestFinished(disconnect);
+    const sources = [
+      location.origin + mount + audio,
+      mount + audio,
+      "https://other.test" + mount + audio,
+      mount + audio.replace("/demo/", "/other/"),
+      "assets/relative.m4a",
+    ];
+    const elements = [
+      makeElement({ tag: "p", text: { value: "Hello" } }),
+      ...sources.map((src, i) => makeElement({ id: String(i), tag: "audio", src })),
+    ];
     const exporting = runIsolatedBrowserExport({
       projectId: "demo",
       previewOrigin: "https://openmotion-preview.example.test",
@@ -270,7 +288,7 @@ describe("runIsolatedBrowserExport bridge orchestration", () => {
       quality: "standard",
       fps: 30,
       duration: 2,
-      elements: [makeElement({ tag: "p", text: { value: "Hello" } })],
+      elements,
       keyframeCache: keyframes,
       onProgress: (u) => progressUpdates.push(u),
     });
@@ -299,9 +317,23 @@ describe("runIsolatedBrowserExport bridge orchestration", () => {
     expect(sentToIframe.map((m) => m.data.type)).toEqual(
       boot === "handshake" ? ["handshake", "browser-export-start"] : ["browser-export-start"],
     );
-    expect(sentToIframe.find((m) => m.data.type === "browser-export-start")?.targetOrigin).toBe(
-      "https://openmotion-preview.example.test",
-    );
+    const start = sentToIframe.find((m) => m.data.type === "browser-export-start")!;
+    expect(start.targetOrigin).toBe("https://openmotion-preview.example.test");
+    const payload = start.data.payload as { elements: TimelineElement[] };
+    expect(elements.slice(1).map((el) => el.src)).toEqual(sources);
+    if (boot === "mounted") {
+      const sent = payload.elements.slice(1).map((el) => el.src);
+      expect(sent).toEqual([audio, audio, ...sources.slice(2)]);
+      disconnect();
+      const lease = start.targetOrigin + buildProjectApiPath("demo", "/preview/~assets/lease-1/");
+      expect(resolveOriginalPreviewMediaUrl(sent[0]!, "demo", start.targetOrigin, lease)).toBe(
+        lease + "assets/original-audio.m4a?v=2&original=1#part",
+      );
+      expect(resolveOriginalPreviewMediaUrl(sent[1]!, "demo", start.targetOrigin, undefined, "?pt=fresh"))
+        .toBe(audio.replace("#part", "&pt=fresh&original=1#part"));
+    } else {
+      expect(JSON.stringify(payload.elements)).toBe(JSON.stringify(elements));
+    }
     expect(origCreateObjectURL).toBeDefined();
   });
 

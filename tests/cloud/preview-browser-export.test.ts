@@ -4,6 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import vm from "node:vm";
+import { randomUUID } from "node:crypto";
+import {
+  previewAssetBase,
+  resolvePreviewTokenSecret,
+  signPreviewToken,
+} from "../../src/auth/preview-token.ts";
+import { createApiFixture } from "./api-app.fixture.ts";
 import { PREVIEW_BROWSER_EXPORT } from "../../src/studio/engine/preview-browser-export.ts";
 import { PREVIEW_BRIDGE_SCRIPT } from "../../src/studio/engine/preview-bridge.ts";
 import {
@@ -13,6 +20,57 @@ import {
 import type { DisklessStudioDeps } from "../../src/studio/context.ts";
 
 describe("preview-browser-export embedded bridge helper", () => {
+  it("restricts export asset CORS to configured origins without granting a session", async () => {
+    const preview = "https://preview.example.test";
+    const { app, config, services } = createApiFixture({
+      config: { PREVIEW_PUBLIC_ORIGIN: preview, MOTION_PUBLIC_BASE_PATH: "/motion/_svc" },
+    });
+    const projectId = randomUUID();
+    const { token } = signPreviewToken(
+      { projectId, workspaceId: config.DEV_WORKSPACE_ID },
+      resolvePreviewTokenSecret(config),
+    );
+    const file = "assets/original-audio.m4a";
+    const url = previewAssetBase(preview, projectId, token) + file + "?original=1";
+    services.files.getFile = async (auth, id, name) => {
+      assert.equal(auth.workspaceId, config.DEV_WORKSPACE_ID);
+      assert.equal(id, projectId);
+      assert.equal(name, file);
+      return {
+        path: file,
+        blobScope: "workspace",
+        sha256: "a".repeat(64),
+        sizeBytes: 128,
+        mimeType: "audio/mp4",
+        isText: false,
+        updatedAt: new Date(),
+      };
+    };
+    for (const origin of [preview, preview + ".other.test"]) {
+      const headers = { Host: new URL(preview).host, Origin: origin };
+      const options = await app.request(url, {
+        method: "OPTIONS",
+        headers: {
+          ...headers,
+          "Access-Control-Request-Method": "GET",
+          "Access-Control-Request-Headers": "Range",
+        },
+      });
+      assert.equal(options.status, 204);
+      assert.match(options.headers.get("access-control-allow-methods") ?? "", /\bGET\b/);
+      assert.match(options.headers.get("access-control-allow-headers") ?? "", /\bRange\b/i);
+      const asset = await app.request(url, { headers });
+      assert.equal(asset.status, 302);
+      assert.equal(asset.headers.get("x-openmotion-media-track"), "original");
+      for (const response of [options, asset]) {
+        const allowed = origin === preview;
+        assert.equal(response.headers.get("access-control-allow-origin"), allowed ? preview : null);
+        assert.equal(response.headers.get("access-control-allow-credentials"), null);
+        if (allowed) assert.match(response.headers.get("vary") ?? "", /\bOrigin\b/i);
+      }
+    }
+  });
+
   it("parses as valid ES5 browser code and registers browser-export handlers in preview-bridge", () => {
     assert.doesNotThrow(() => new vm.Script(`(function(){${PREVIEW_BROWSER_EXPORT}})()`));
     assert.match(PREVIEW_BRIDGE_SCRIPT, /browser-export-start/);

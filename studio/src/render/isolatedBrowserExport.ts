@@ -1,4 +1,4 @@
-import { serviceRoutePath } from "../../../shared/motion-service-url";
+import { serviceBase, serviceRoutePath } from "../../../shared/motion-service-url";
 import { motionPortalContainer } from "../utils/motionDomTarget";
 import { getPrivateCacheSignal } from "../motion/swrCache";
 import type { CanvasResolution } from "@hyperframes/parsers";
@@ -114,6 +114,20 @@ export function buildIsolatedExportPreviewUrl(options: {
   target.searchParams.set("capture", "1");
   target.searchParams.set("pt", token);
   return target.href;
+}
+
+function isolatedExportElements(elements: readonly TimelineElement[], projectId: string) {
+  if (!serviceBase()) return elements;
+  const prefix = buildProjectApiPath(projectId, "/preview/");
+  const origin = window.location.origin;
+  const absolutePrefix = origin + prefix;
+  return elements.map((element) => {
+    const { src } = element;
+    if (!src) return element;
+    const path = src.startsWith(absolutePrefix) ? src.slice(origin.length) : src;
+    if (!path.startsWith(prefix)) return element;
+    return { ...element, src: serviceRoutePath(path) };
+  });
 }
 
 function buildDefaultCompositionUrl(
@@ -503,7 +517,7 @@ export async function runIsolatedBrowserExport(
             resolution,
             compositionDimensions: effectiveCompositionDimensions ?? null,
             duration,
-            elements: elements as readonly TimelineElement[],
+            elements: isolatedExportElements(elements, projectId),
             keyframeEntries: serializedKeyframes,
             htmlCaptureMode,
             snapdomEngine,
