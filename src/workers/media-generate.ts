@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
@@ -19,6 +19,7 @@ import type { Database, DbExecutor } from '../db/client.ts';
 import { asInsert, asUpdate } from '../db/helpers.ts';
 import { assets, assetVersions, type AssetModality } from '../db/schema/blobs-assets.ts';
 import { jobs } from '../db/schema/jobs.ts';
+import { removeWorkDir } from '../infra/temp-storage.ts';
 import type { Logger } from '../infra/logger.ts';
 import { cancelChannel, jobChannel, type RedisEventBus } from '../infra/redis.ts';
 import { thumbnailKey, workspaceBlobKey } from '../infra/storage.ts';
@@ -1006,6 +1007,6 @@ export async function processMediaGenerateJob<K extends MediaGenerateJobName>(
     if (unsubscribeCancel) {
       await unsubscribeCancel().catch(() => {});
     }
-    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    await removeWorkDir(workDir, deps.logger);
   }
 }

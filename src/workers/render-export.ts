@@ -37,6 +37,7 @@ import { asUpdate } from '../db/helpers.ts';
 import { jobs } from '../db/schema/jobs.ts';
 import { projectFiles, projectVersionFiles } from '../db/schema/project-files.ts';
 import { workRounds } from '../db/schema/projects.ts';
+import { removeWorkDir, sampleStorage } from '../infra/temp-storage.ts';
 import type { Logger } from '../infra/logger.ts';
 import { cancelChannel, jobChannel, projectChannel, type RedisEventBus } from '../infra/redis.ts';
 import {
@@ -200,6 +201,7 @@ export function selectReferencedMediaCandidates(
 }
 
 export interface RenderExportDeps {
+  readonly scratchLimitBytes?: number;
   readonly executionAdapter?: RenderExecutionAdapter;
   readonly executionSignal?: AbortSignal;
   readonly assertLease?: () => Promise<void>;
@@ -244,6 +246,10 @@ export interface RenderExportDeps {
     env: Record<string, string>;
     signal?: AbortSignal;
   }) => Promise<void>;
+}
+
+class ScratchLimitError extends Error {
+  constructor() { super('Export exceeded its temporary scratch space budget'); }
 }
 
 export interface RenderHealthHeartbeatHandle {
@@ -356,8 +362,7 @@ export async function sweepStaleRenderTempDirs(tmpBaseDir = os.tmpdir(), logger?
       ) {
         continue;
       }
-      await rm(path.join(tmpBaseDir, entry.name), { recursive: true, force: true }).catch(() => {});
-      removed += 1;
+      if (await removeWorkDir(path.join(tmpBaseDir, entry.name), logger)) removed += 1;
     }
   } catch (error) {
     logger?.warn('Failed to sweep stale render temp dirs', { tmpBaseDir, error });
@@ -379,6 +384,7 @@ export async function hydrateSnapshotFilesToDir(params: {
   onlyReferencedMedia?: boolean;
   isolated?: boolean;
   signal?: AbortSignal;
+  scratchLimitBytes?: number;
 }): Promise<HydratedWorkspaceResult> {
   if (params.isolated && (params.files.length > 4096 ||
       params.files.reduce((total, file) => total + file.sizeBytes, 0) > MAX_RENDER_INPUT_BYTES)) {
@@ -401,13 +407,17 @@ export async function hydrateSnapshotFilesToDir(params: {
     if (next) next();
   };
 
+  let selectedBytes = 0;
   const hydrateBatch = async (batch: readonly HydratedSnapshotFile[]): Promise<void> => {
     if (batch.length === 0) return;
+    selectedBytes += batch.reduce((sum, file) => sum + file.sizeBytes, 0);
+    if (params.scratchLimitBytes !== undefined && selectedBytes > params.scratchLimitBytes) throw new ScratchLimitError();
     let cursor = 0;
     const workerCount = Math.min(HYDRATION_CONCURRENCY, Math.max(1, batch.length));
 
+    let failed = false;
     const runWorker = async () => {
-      for (;;) {
+      while (!failed) {
         const idx = cursor;
         cursor += 1;
         if (idx >= batch.length) return;
@@ -441,7 +451,7 @@ export async function hydrateSnapshotFilesToDir(params: {
             transform(chunk: Buffer, _encoding, callback) {
               const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
               transferred += buf.length;
-              if (params.isolated && transferred > file.sizeBytes) {
+              if ((params.isolated || params.scratchLimitBytes !== undefined) && transferred > file.sizeBytes) {
                 callback(new Error('Hydrated blob exceeds declared size'));
                 return;
               }
@@ -472,7 +482,11 @@ export async function hydrateSnapshotFilesToDir(params: {
       }
     };
 
-    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    // Do not let sibling downloads recreate files after the job's finally block.
+    const results = await Promise.allSettled(Array.from({ length: workerCount }, () =>
+      runWorker().catch(error => { failed = true; throw error; })));
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
   };
 
   let hydratedCount = 0;
@@ -663,6 +677,9 @@ export async function processExportRenderJob(
   const outputFilePath = path.join(outputDir, isolated ? `artifact-0.${format}` : safeOutputName);
   const abortController = new AbortController();
   const startedMs = Date.now();
+  const scratchLimit = isolated ? undefined :
+    Math.floor((deps.scratchLimitBytes ?? 8 * 1024 ** 3) / Math.max(1, deps.concurrency ?? 1));
+  let stopGuard: (() => void) | undefined;
   let unsubscribeCancel: (() => Promise<void>) | null = null;
   let claimed = false;
   let verificationFailure: VerificationReport['checks'][number] | undefined;
@@ -899,6 +916,14 @@ export async function processExportRenderJob(
       mkdir(outputDir, { recursive: true, mode: 0o700 }),
     ]);
 
+    if (scratchLimit !== undefined && process.platform === 'linux') {
+      stopGuard = sampleStorage(renderRootDir, 2000, deps.logger, bytes => {
+        if (bytes > scratchLimit && !abortController.signal.aborted) {
+          deps.logger.warn('Export exceeded scratch budget', { bytes, scratchLimit });
+          abortController.abort(new ScratchLimitError());
+        }
+      });
+    }
     const snapshotRows = await deps.db
       .select({
         path: projectVersionFiles.path,
@@ -937,7 +962,8 @@ export async function processExportRenderJob(
       })),
       onlyReferencedMedia: true,
       isolated: Boolean(isolated),
-      signal: isolatedSignal,
+      signal: isolatedSignal ?? abortController.signal,
+      scratchLimitBytes: scratchLimit,
     });
 
     abortController.signal.throwIfAborted();
@@ -1095,10 +1121,12 @@ export async function processExportRenderJob(
         });
       }
     } finally {
+      stopGuard?.();
       renderActive = false;
       await Promise.allSettled([redisPublishChain, pendingDbPersist]);
     }
 
+    abortController.signal.throwIfAborted();
     const renderLogContent = `${renderResult.stdout}\n${renderResult.stderr}`.trim() + '\n';
     const logKey = isolated ? isolatedRenderExportKey(workspaceId, jobId, claimToken, 'render.log') : exportKey(workspaceId, jobId, 'render.log');
     const logBytes = Buffer.from(renderLogContent, 'utf8');
@@ -1274,9 +1302,12 @@ export async function processExportRenderJob(
     });
     return { jobId, state: 'completed', ...resultJson };
   } catch (error) {
+    if (abortController.signal.reason instanceof ScratchLimitError) error = abortController.signal.reason;
     if (claimed && !isolatedCommitted) {
+      if (error instanceof ScratchLimitError) failureCode = 'EXPORT_SCRATCH_LIMIT';
       const isCancelled = isolated ? explicitCancel :
-        abortController.signal.aborted || (error instanceof Error && error.message === 'COMMAND_CANCELLED');
+        !(error instanceof ScratchLimitError) && (abortController.signal.aborted ||
+          (error instanceof Error && error.message === 'COMMAND_CANCELLED'));
       const interrupted = isolated && !isCancelled && (deps.executionSignal?.aborted ||
         (abortController.signal.reason instanceof Error && abortController.signal.reason.message === 'RENDER_LEASE_LOST') ||
         (error instanceof Error && error.message === 'RENDER_LEASE_LOST'));
@@ -1388,12 +1419,13 @@ export async function processExportRenderJob(
     }
     throw error;
   } finally {
+    stopGuard?.();
     if (fenceCheck) clearInterval(fenceCheck);
     if (unsubscribeCancel) {
       await unsubscribeCancel().catch(() => {});
     }
-    // CRITICAL INVARIANT: ALWAYS wipe ephemeral /tmp/om-render-<jobId> on success, failure, or cancellation!
-    await rm(renderRootDir, { recursive: true, force: true }).catch(() => {});
+    // A duplicate delivery that lost the claim must leave the active worker alone.
+    if (claimed) await removeWorkDir(renderRootDir, deps.logger);
   }
 }
 
@@ -1530,7 +1562,7 @@ export async function processRenderThumbnailJob(
     return { key: destKey, bytes: pngBytes.byteLength };
   } finally {
     // CRITICAL INVARIANT: ALWAYS wipe ephemeral /tmp/om-thumb-* directory!
-    await rm(thumbRootDir, { recursive: true, force: true }).catch(() => {});
+    await removeWorkDir(thumbRootDir, deps.logger);
   }
 }
 

@@ -118,6 +118,8 @@ const rawConfigSchema = z.object({
   PRISM_GAME_CACHE_DIR: optionalNonEmptyString,
   CATALOG_FILMSTRIP_AUTO_BAKE: booleanEnv.default(true),
   PREVIEW_TOKEN_TTL_SEC: z.coerce.number().int().positive().default(900),
+  TMP_METRICS_PORT: z.coerce.number().int().min(1).max(65535).optional(),
+  RENDER_SCRATCH_LIMIT_BYTES: z.coerce.number().int().positive().optional(),
   PORT: z.coerce.number().int().min(1).max(65535).default(4173),
   BIND_HOST: z.string().min(1).default('0.0.0.0'),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),

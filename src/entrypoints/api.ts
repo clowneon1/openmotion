@@ -114,6 +114,7 @@ import {
 } from '../infra/cutover.ts';
 import { CUTOVER_GENERATION_HEADER } from '../../shared/cutover-status.ts';
 import { createLogger, type Logger } from '../infra/logger.ts';
+import { startTempMetrics } from '../infra/temp-storage.ts';
 import { requestLogFields } from '../infra/http-request-log.ts';
 import { QueueService } from '../infra/queues.ts';
 import {
@@ -3912,6 +3913,7 @@ export async function startApiServer(options: StartApiServerOptions = {}): Promi
     });
   });
 
+  shutdown.register('temp-metrics', startTempMetrics(logger, config.TMP_METRICS_PORT).close);
   shutdown.register('http-server', async () => {
     await new Promise<void>((resolve, reject) => {
       server.close((error) => (error ? reject(error) : resolve()));

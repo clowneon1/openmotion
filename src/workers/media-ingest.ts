@@ -58,6 +58,7 @@ import {
   projectVersions,
 } from '../db/schema/project-files.ts';
 import { projects } from '../db/schema/projects.ts';
+import { removeWorkDir } from '../infra/temp-storage.ts';
 import type { Logger } from '../infra/logger.ts';
 import {
   buildPreviewProxyJobId,
@@ -1857,7 +1858,7 @@ export async function handleUploadCommitJob(
     ]);
     throw error;
   } finally {
-    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    await removeWorkDir(workDir, deps.logger);
   }
 }
 
@@ -1995,7 +1996,7 @@ export async function handleUrlFetchJob(
     ]);
     throw error;
   } finally {
-    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    await removeWorkDir(workDir, deps.logger);
   }
 }
 
@@ -2064,7 +2065,7 @@ export async function handleMediaProbeJob(
     });
     return metadata;
   } finally {
-    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    await removeWorkDir(workDir, deps.logger);
   }
 }
 
@@ -2113,7 +2114,7 @@ export async function handleImageThumbnailJob(
     });
     return { key: destKey, bytes: buffer.byteLength };
   } finally {
-    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    await removeWorkDir(workDir, deps.logger);
   }
 }
 
@@ -2480,7 +2481,7 @@ export async function handleGenerateVideoSpriteJob(
     });
     throw error;
   } finally {
-    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    await removeWorkDir(workDir, deps.logger);
   }
 }
 
@@ -2617,7 +2618,7 @@ export async function handleExtractWaveformPeaksJob(
     }).catch(() => {});
     throw error;
   } finally {
-    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    await removeWorkDir(workDir, deps.logger);
   }
 }
 
@@ -2709,7 +2710,7 @@ export async function handleLoudnessNormalizeJob(
 
     return summaryPayload;
   } finally {
-    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    await removeWorkDir(workDir, deps.logger);
   }
 }
 
@@ -2897,7 +2898,7 @@ export async function handleFreezeFrameJob(
 
     return resultPayload;
   } finally {
-    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    await removeWorkDir(workDir, deps.logger);
   }
 }
 
@@ -3028,7 +3029,7 @@ export async function handleExtractAssetReadJob(
 
     return result;
   } finally {
-    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    await removeWorkDir(workDir, deps.logger);
   }
 }
 
@@ -3062,7 +3063,7 @@ export async function handleInlineVideoPreviewJob(
     await deps.storage.putObject(posterKey, posterBuf, 'image/jpeg', posterBuf.byteLength);
     return { posterKey, bytes: posterBuf.byteLength };
   } finally {
-    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    await removeWorkDir(workDir, deps.logger);
   }
 }
 
@@ -3425,7 +3426,7 @@ export async function handleGeneratePreviewProxyJob(
     });
     throw error;
   } finally {
-    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    await removeWorkDir(workDir, deps.logger);
   }
 }
 

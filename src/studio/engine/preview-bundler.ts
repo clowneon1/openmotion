@@ -599,7 +599,7 @@ export function createPreviewBuildBusyHtml(projectId: string, retryAfterSeconds:
 
 /**
  * Create a Redis-cached Google Fonts `fetchImpl` so `injectDeterministicFontFaces` runs with
- * `allowSystemFontCapture: false` and zero local filesystem cache writes.
+ * `allowSystemFontCapture: false` and the API image disables the separate Hyperframes disk cache.
  */
 export function createCachedFontFetch(
   fontCssCache?: FontCssCachePort,

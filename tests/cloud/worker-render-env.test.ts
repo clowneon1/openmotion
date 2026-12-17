@@ -293,7 +293,7 @@ describe('worker-render Security Boundary: buildRenderSubprocessEnv & Isolated S
     assert.equal(env.HYPERFRAMES_GSAP_WRITER, 'acorn');
     assert.equal(env.HYPERFRAMES_PREVIEW_HOST, '127.0.0.1');
     assert.equal(env.HYPERFRAMES_RENDER_DETACHED, '1');
-    assert.equal(env.HYPERFRAMES_FONT_CACHE_DIR, '/tmp/hf-font-cache');
+    assert.equal(env.HYPERFRAMES_FONT_CACHE_DIR, '/tmp/om-render-test/home/.cache/fonts');
     assert.equal(env.HYPERFRAMES_CACHE_DIR, '/tmp/om-render-test/home/.cache');
     assert.equal(env.HYPERFRAMES_CONFIG_DIR, '/tmp/om-render-test/home/.config');
     assert.equal(env.CONTAINER, 'true');
@@ -777,6 +777,60 @@ describe('worker-render: CLI Argument Builders (hyperframes@0.9.7 snapshot & ren
 });
 
 describe('worker-render: End-to-End Export Lifecycle, Failure & Cancel /tmp Cleanup, Thumbnail & Heartbeat', () => {
+  it('leaves an active job directory intact when a duplicate delivery loses its claim', async () => {
+    const tmpBaseDir = await mkdtemp(path.join(os.tmpdir(), 'om-test-duplicate-'));
+    try {
+      const active = path.join(tmpBaseDir, 'om-render-' + JID_OK);
+      await mkdir(active);
+      await processExportRenderJob({
+        db: createFakeRenderDb([], () => []), storage: new MemoryStorage(),
+        eventBus: new MemoryEventBus(), logger: SILENT_LOGGER, workerId: 'duplicate', tmpBaseDir,
+      }, {
+        jobId: JID_OK, workspaceId: WID_A, projectId: PID_A, versionId: VID_A,
+        revision: REV_1, outputName: 'active.mp4', format: 'mp4', phase1: true,
+      });
+      await access(active);
+    } finally {
+      await rm(tmpBaseDir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails an over-budget export without recording a user cancellation or leaving scratch files', { skip: process.platform !== 'linux' }, async () => {
+    const tmpBaseDir = await mkdtemp(path.join(os.tmpdir(), 'om-test-quota-'));
+    try {
+      const storage = new MemoryStorage();
+      const html = '<html><body>Hello</body></html>';
+      const hash = sha256(html);
+      await storage.putObject(workspaceBlobKey(WID_A, hash), html, 'text/html');
+      const updates: Array<Record<string, unknown>> = [];
+      const db = createFakeRenderDb([
+        { path: 'index.html', blobScope: 'workspace', sha256: hash, sizeBytes: html.length, mimeType: 'text/html' },
+      ], values => { updates.push(values); return [{ id: JID_FAIL }]; });
+      await assert.rejects(processExportRenderJob({
+        db, storage, eventBus: new MemoryEventBus(), logger: SILENT_LOGGER, workerId: 'test',
+        tmpBaseDir, scratchLimitBytes: 1024 * 1024,
+        runRenderCommand: async (_root, project, _args, { signal }) => {
+          await writeFile(path.join(project, 'frames'), Buffer.alloc(2 * 1024 * 1024));
+          await new Promise<void>((_, reject) => {
+            const timer = setTimeout(() => reject(new Error('missing disk guard')), 5000);
+            signal?.addEventListener('abort', () => {
+              clearTimeout(timer);
+              reject(new Error('COMMAND_CANCELLED'));
+            }, { once: true });
+          });
+          throw new Error('unreachable');
+        },
+      }, {
+        jobId: JID_FAIL, workspaceId: WID_A, projectId: PID_A, versionId: VID_A,
+        revision: REV_1, outputName: 'large.mp4', format: 'mp4', phase1: true,
+      }), /scratch space/i);
+      assert.ok(updates.some(u => u.state === 'failed' && u.errorCode === 'EXPORT_SCRATCH_LIMIT'));
+      await assert.rejects(access(path.join(tmpBaseDir, 'om-render-' + JID_FAIL)));
+    } finally {
+      await rm(tmpBaseDir, { recursive: true, force: true });
+    }
+  });
+
   it('completes verified export, uploads MP4 + render.log, and ALWAYS wipes /tmp on success, failure, and cancellation', async () => {
     const tmpBase = await mkdtemp(path.join(os.tmpdir(), 'om-test-render-root-'));
     try {

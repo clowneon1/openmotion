@@ -145,6 +145,8 @@ COPY --from=deps-build /app/packages/observability/dist ./packages/observability
 # Target 1: api — stateless, diskless HTTP/SSE/MCP server (NO Chromium/FFmpeg)
 # -----------------------------------------------------------------------------
 FROM prod-base AS api
+COPY scripts/patch-api-font-cache.mjs ./scripts/
+RUN node scripts/patch-api-font-cache.mjs
 COPY --chown=node:node template-library/ ./template-library/
 COPY --from=fonts-catalog --chown=node:node /app/fonts /app/fonts
 

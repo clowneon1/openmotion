@@ -15,6 +15,7 @@ import {
 import type { StoragePort } from '../contracts/storage.ts';
 import { createDbHandle, type Database } from '../db/client.ts';
 import type { AppConfig } from '../infra/config.ts';
+import { startTempMetrics, sweepMediaTempDirs } from '../infra/temp-storage.ts';
 import { createLogger, type Logger } from '../infra/logger.ts';
 import {
   QueueService,
@@ -391,6 +392,7 @@ export async function startRenderWorker(deps: RenderWorkerDeps): Promise<{
             workerId,
             cloudTracking,
             concurrency,
+            scratchLimitBytes: config.RENDER_SCRATCH_LIMIT_BYTES,
             captureWorkers: config.RENDER_CAPTURE_WORKERS,
             bakeState,
             shouldYieldCatalogBake,
@@ -536,7 +538,9 @@ export async function startWorkerRuntime(options: StartWorkerRuntimeOptions): Pr
 
   let workers: Worker[] = [];
   try {
+    shutdown.register('temp-metrics', startTempMetrics(logger, config.TMP_METRICS_PORT).close);
     if (role === 'media') {
+      if (process.env.KUBERNETES_SERVICE_HOST) await sweepMediaTempDirs(os.tmpdir(), logger);
       const gateway = options.modelGateway ?? createFallbackWorkerModelGateway(config);
       workers = await startMediaWorker({
         config,
