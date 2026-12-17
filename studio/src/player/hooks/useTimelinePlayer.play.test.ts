@@ -1,6 +1,9 @@
 // @vitest-environment happy-dom
 
 import { act } from "react";
+import { useLinkedClipPreferences } from "../../utils/linkedClipPreferences";
+import { buildProjectApiPath } from "../../utils/projectRouting";
+import { PREVIEW_BRIDGE_SOURCE, PREVIEW_BRIDGE_VERSION } from "../lib/previewAdapter";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   makeAdapterWindow,
@@ -59,11 +62,12 @@ it("does not start playback while a switched-to composition's preview is still l
   act(() => root.unmount());
 });
 
-function postFromRuntime(win: object, data: Record<string, unknown>) {
+function postFromRuntime(win: object, data: Record<string, unknown>, origin = "") {
   act(() => {
     window.dispatchEvent(
       new MessageEvent("message", {
         source: win as unknown as Window,
+        origin,
         data: { source: "hf-preview", ...data },
       }),
     );
@@ -153,4 +157,38 @@ it("does not let the blank page's load step enable Play for the preview that rep
   act(() => api.onIframeLoad());
   await vi.waitFor(() => expect(usePlayerStore.getState().timelineReady).toBe(true));
   act(() => root.unmount());
+});
+
+it.each([
+  [12, 1, 817, 817 / 12],
+  [24, 1, 240, 10],
+  [25, 1, 250, 10],
+  [30, 1, 300, 10],
+  [60, 1, 600, 10],
+  [24000, 1001, 240, 10.01],
+  [30000, 1001, 300, 10.01],
+  [60000, 1001, 600, 10.01],
+  [12, 0, 300, 10],
+])("keeps the isolated timeline and late clips at %i/%i fps", (numerator, denominator, frames, total) => {
+  const { api, root } = renderTimelinePlayerHarness();
+  const priorFps = useLinkedClipPreferences.getState().compositionFps;
+  const frame = document.createElement("iframe");
+  const origin = "https://preview.test";
+  frame.src = origin + buildProjectApiPath("p", "/preview?pt=active");
+  Object.defineProperty(frame, "contentWindow", { value: { postMessage: vi.fn() } });
+  api.iframeRef.current = frame;
+  try {
+    postFromRuntime(frame.contentWindow!, {
+      source: PREVIEW_BRIDGE_SOURCE, version: PREVIEW_BRIDGE_VERSION,
+      type: "timeline-state", projectId: "p", token: "active",
+      durationInFrames: frames, fps: { numerator, denominator },
+      clips: [{ id: "outro", start: total - 1, duration: 1, track: 1, kind: "element", tagName: "div" }],
+    }, origin);
+    expect(usePlayerStore.getState().duration).toBeCloseTo(total, 8);
+    expect(useLinkedClipPreferences.getState().compositionFps).toBeCloseTo(frames / total, 8);
+    expect(usePlayerStore.getState().elements).toMatchObject([{ id: "outro", duration: 1 }]);
+  } finally {
+    act(() => root.unmount());
+    useLinkedClipPreferences.getState().setCompositionFps(priorFps);
+  }
 });
