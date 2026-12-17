@@ -445,7 +445,7 @@ export function useProjectArchives(
       }
       return next;
     });
-  const loading = !workspace.status && !workspace.error && !workspace.projects.length;
+  const loading = !workspace.catalogLoaded && !workspace.catalogError;
   const manager = (
     <>
       <input
@@ -636,7 +636,7 @@ export function useProjectArchives(
                   [0, 1, 2].map((id) => (
                     <Skeleton key={id} style={{ height: "var(--motion-control)" }} />
                   ))}
-                {workspace.error && !catalog.length && !workspace.status ? (
+                {workspace.catalogError && !catalog.length ? (
                   <div className="om-empty">
                     <p className="om-muted">{t("Check your connection and try again.")}</p>
                     <Button

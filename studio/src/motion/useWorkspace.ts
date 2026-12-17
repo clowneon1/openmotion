@@ -58,6 +58,10 @@ import {
 } from "./swrCache";
 
 const WORKSPACE_CATALOG_CACHE_KEY = "workspace-catalog";
+const catalogProjects = (catalog: ProjectCatalog) =>
+  catalog.projects.concat(catalog.trashedProjects ?? []);
+const trashedIds = (projects: SavedProject[]) =>
+  new Set(projects.filter((project) => project.trashedAt).map((project) => project.id));
 const workspaceStatusPath = "/project/status?view=summary";
 const pendingDraftRequest = { suppressAuthRecovery: true, deferUnauthorized: true };
 
@@ -173,9 +177,7 @@ export function useWorkspace(
     ),
   );
   const visibleSessions = useMemo(() => {
-    const trashed = new Set(
-      projects.filter((project) => project.trashedAt).map((project) => project.id),
-    );
+    const trashed = trashedIds(projects);
     return sessions.flatMap((session) => availableSession(session, trashed) ?? []);
   }, [projects, sessions]);
   const [status, setStatus] = useState<WorkspaceStatus | null>(null);
@@ -223,8 +225,8 @@ export function useWorkspace(
     (catalog: ProjectCatalog) => {
       if (!isCurrentCache()) return;
       // The catalog keeps project order; opening a project must not move its sidebar row.
-      const ordered = catalog.projects;
-      knownCatalog.current = ordered;
+      const ordered = catalogProjects(catalog);
+      knownCatalog.current = catalog.projects;
       setActiveProjectId(catalog.activeId);
       setProjects((previous) =>
         JSON.stringify(previous) === JSON.stringify(ordered) ? previous : ordered,
@@ -352,16 +354,7 @@ export function useWorkspace(
           !isNotFoundSpaPath(nav.workspacePathname(), location.search, location.hash);
         if (awaitingArtifact) {
           const saved = catalog.sessions?.find((item) => item.id === sessionWithoutProject);
-          const session =
-            saved &&
-            availableSession(
-              saved,
-              new Set(
-                catalog.projects
-                  .filter((project) => project.trashedAt)
-                  .map((project) => project.id),
-              ),
-            );
+          const session = saved && availableSession(saved, trashedIds(catalogProjects(catalog)));
           const generated =
             session?.artifacts.find((item) => item.id === session.activeArtifactId) ??
             session?.artifacts.at(-1);
@@ -779,6 +772,7 @@ export function useWorkspace(
     status,
     authRequired,
     catalogLoaded,
+    catalogError: catalogRead.error,
     busy,
     actingRef: acting,
     navigationError,
