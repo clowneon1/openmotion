@@ -1,7 +1,16 @@
 import { sanitizeExportFilename } from "./exportFilename";
 import { motionLocalStorage } from "../../motion/storage";
 import { hiddenRendersKey } from "../../motion/storageKeys";
-import { getPrivateCacheEpoch, subscribePrivateCacheInvalidation } from "../../motion/swrCache";
+import { getPrivateCacheEpoch, getPrivateSwrIdentity, subscribeAccountBoundaryChange, subscribePrivateCacheInvalidation } from "../../motion/swrCache";
+import {
+  announceInterruptedBrowserExport,
+  clearInterruptedBrowserExports,
+  forgetInterruptedBrowserExports,
+  interruptedBrowserExports,
+  recordInterruptedBrowserExport,
+  unannouncedBrowserExport,
+  type BrowserExportRetry,
+} from "./interruptedBrowserExports";
 import { useEmptyPreview } from "../nle/useEmptyPreview";
 import { useMvpEditor } from "../../motion/StudioHost";
 import { useWorkspaceProjectState } from "../../motion/runtime/WorkspaceChromeContext";
@@ -50,6 +59,10 @@ export interface RenderJob {
   lastCheckedAt?: number;
   fileAvailable?: boolean;
   settings?: Record<string, unknown>;
+  /** A browser export stopped by an editor remount, not by the user. */
+  interrupted?: boolean;
+  /** Settings to start the same browser export again. */
+  retry?: BrowserExportRetry;
 }
 
 // The CLI consumes this same source through @hyperframes/core's re-export.
@@ -124,6 +137,15 @@ export function useRenderQueue(
   jobsRef.current = jobs;
   const closeActiveEventSource = useRenderProgress(projectId, jobs, setJobs);
   const browserExportsRef = useRef(new Map<string, AbortController>());
+  // What each running browser export needs to be reported if the editor
+  // unmounts under it. Deleted when the export settles or the user stops it.
+  const browserExportRecords = useRef(new Map<string, {
+    projectId: string;
+    scope: string | null;
+    job: Pick<RenderJob, "id" | "requestId" | "filename" | "createdAt" | "progress" | "settings">;
+    retry: BrowserExportRetry;
+  }>());
+  const [interruptedNotice, setInterruptedNotice] = useState<string | null>(null);
   const blobUrlsRef = useRef(new Set<string>());
   const startingRef = useRef<string | null>(null);
   const [startingProject, setStartingProject] = useState<string | null>(null);
@@ -175,8 +197,7 @@ export function useRenderQueue(
   }, [setJobs, accountEpoch]);
 
   useEffect(() => {
-    for (const controller of browserExportsRef.current.values()) controller.abort();
-    browserExportsRef.current.clear();
+    stopBrowserExports(browserExportsRef.current, browserExportRecords.current);
     for (const blobUrl of blobUrlsRef.current) URL.revokeObjectURL(blobUrl);
     blobUrlsRef.current.clear();
     sessionJobs.current.clear();
@@ -187,13 +208,28 @@ export function useRenderQueue(
     setActionError(null);
     setChecking(false);
     historyRequest.current++;
-  }, [projectId, accountEpoch]);
+    // A browser export stopped by an earlier editor mount stays visible with
+    // its retry settings instead of disappearing from the queue.
+    if (projectId) {
+      const scope = getPrivateSwrIdentity();
+      const stopped = interruptedBrowserExports(projectId, scope);
+      if (stopped.length > 0) setJobs(previous => mergeRenderJobs(previous, stopped));
+      setInterruptedNotice(unannouncedBrowserExport(projectId, scope));
+    } else setInterruptedNotice(null);
+  }, [projectId, accountEpoch, setJobs]);
 
   useEffect(() => () => {
-    for (const controller of browserExportsRef.current.values()) controller.abort();
-    browserExportsRef.current.clear();
+    stopBrowserExports(browserExportsRef.current, browserExportRecords.current);
     for (const blobUrl of blobUrlsRef.current) URL.revokeObjectURL(blobUrl);
     blobUrlsRef.current.clear();
+  }, []);
+
+  // A different account in this tab must never see another account's stopped export.
+  useEffect(() => subscribeAccountBoundaryChange(() => clearInterruptedBrowserExports()), []);
+
+  const acknowledgeInterruptedExport = useCallback((jobId: string) => {
+    announceInterruptedBrowserExport(jobId);
+    setInterruptedNotice(current => current === jobId ? null : current);
   }, []);
 
   const loadRenders = useCallback(async () => {
@@ -405,6 +441,16 @@ export function useRenderQueue(
         requestResult("accepted");
         const baseName = sanitizeExportFilename(projectTitleRef.current);
         const filename = `${baseName || `OpenMotion-${jobId.slice(0, 8)}`}.${format}`;
+        // A new attempt replaces the record of an earlier stopped one.
+        forgetInterruptedBrowserExports(projectId);
+        setInterruptedNotice(null);
+        const record = {
+          projectId,
+          scope: getPrivateSwrIdentity(),
+          job: { id: jobId, requestId, filename, createdAt: startTime, progress: 0, settings },
+          retry: { format, quality, fps, resolution },
+        };
+        browserExportRecords.current.set(jobId, record);
         addSessionJob(
           {
             id: jobId,
@@ -433,6 +479,7 @@ export function useRenderQueue(
               iframe,
               signal: controller.signal,
               onProgress: ({ progress, stage }: { progress: number; stage: string }) => {
+                record.job.progress = progress;
                 if (currentProject.current !== projectId) return;
                 setJobs((prev) =>
                   prev.map((j) => (j.id === jobId && j.status === "rendering" ? { ...j, progress, stage } : j)),
@@ -485,6 +532,7 @@ export function useRenderQueue(
             );
           } finally {
             browserExportsRef.current.delete(jobId);
+            browserExportRecords.current.delete(jobId);
           }
         })();
         return jobId;
@@ -628,6 +676,7 @@ export function useRenderQueue(
     if (job.browserLocal) {
       setActionError(null);
       setJobs(previous => previous.map(candidate => candidate.id === jobId ? { ...candidate, status: "cancelling" } : candidate));
+      browserExportRecords.current.delete(jobId);
       browserExportsRef.current.get(jobId)?.abort();
       return;
     }
@@ -669,6 +718,8 @@ export function useRenderQueue(
       setActionError(null);
       const target = jobsRef.current.find((j) => j.id === jobId);
       if (target?.browserLocal) {
+        browserExportRecords.current.delete(jobId);
+        if (projectId) forgetInterruptedBrowserExports(projectId, [jobId]);
         browserExportsRef.current.get(jobId)?.abort();
         browserExportsRef.current.delete(jobId);
         if (target.localBlobUrl) {
@@ -704,6 +755,7 @@ export function useRenderQueue(
   const clearCompleted = useCallback(() => {
     setJobs((prev) => {
       const finished = prev.filter((j) => !isPendingRender(j));
+      if (projectId) forgetInterruptedBrowserExports(projectId, finished.filter(j => j.interrupted).map(j => j.id));
       if (projectId && finished.length > 0) {
         const hidden = readHiddenIds(projectId);
         for (const j of finished) hidden.add(j.id);
@@ -777,6 +829,8 @@ export function useRenderQueue(
       emptyComposition,
       ffmpegChecking,
       recheckFfmpeg,
+      interruptedExport: interruptedNotice,
+      acknowledgeInterruptedExport,
     }),
     [
       jobs,
@@ -796,6 +850,25 @@ export function useRenderQueue(
       emptyComposition,
       ffmpegChecking,
       recheckFfmpeg,
+      interruptedNotice,
+      acknowledgeInterruptedExport,
     ],
   );
+}
+
+/**
+ * Stops every browser export this mount still runs. One the user did not stop
+ * is recorded first, so the next mount can show why no file arrived.
+ */
+function stopBrowserExports(
+  controllers: Map<string, AbortController>,
+  records: Map<string, Parameters<typeof recordInterruptedBrowserExport>[0]>,
+) {
+  for (const [jobId, controller] of controllers) {
+    const record = records.get(jobId);
+    if (record && !controller.signal.aborted) recordInterruptedBrowserExport({ ...record, job: { ...record.job } });
+    controller.abort();
+  }
+  controllers.clear();
+  records.clear();
 }

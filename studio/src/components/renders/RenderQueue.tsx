@@ -508,6 +508,11 @@ export const RenderQueue = memo(function RenderQueue({
                 onCancel={() => onCancel?.(job.id)}
                 onRecheck={onRecheck ? () => onRecheck(job.id) : undefined}
                 checking={checking}
+                onRetry={job.interrupted && job.retry && !isRendering ? () => {
+                  const retry = job.retry!;
+                  void onStartRender(retry.format ?? "mp4", retry.quality ?? "standard", retry.resolution ?? "auto",
+                    (retry.fps ?? 30) as 24 | 30 | 60, undefined, undefined, "browser");
+                } : undefined}
               />
             ))}
           </div>

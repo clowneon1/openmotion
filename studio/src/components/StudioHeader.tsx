@@ -67,6 +67,14 @@ export const StudioHeader = memo(function StudioHeader({
   const isRendering = renderQueue.isRendering;
   const ffmpegMissing = renderQueue.ffmpegMissing;
   useEffect(() => setExportOpen(false), [projectId]);
+  // The editor remounted under a running browser export: put the user back in
+  // the Export panel, where the stopped export and its retry action are shown.
+  const { interruptedExport, acknowledgeInterruptedExport } = renderQueue;
+  useEffect(() => {
+    if (!host?.mvpEditor || !interruptedExport) return;
+    setExportOpen(true);
+    acknowledgeInterruptedExport?.(interruptedExport);
+  }, [host?.mvpEditor, interruptedExport, acknowledgeInterruptedExport]);
 
   return (
     <HeaderFrame>
