@@ -49,6 +49,9 @@ export interface StudioShellValue {
     emptyComposition?: boolean;
     ffmpegChecking: boolean;
     recheckFfmpeg: () => void;
+    /** A browser export stopped by an editor remount that the user has not seen yet. */
+    interruptedExport?: string | null;
+    acknowledgeInterruptedExport?: (jobId: string) => void;
   };
   compositionDimensions: CompositionDimensions | null;
   waitForPendingDomEditSaves: (options?: { blur?: boolean }) => Promise<void>;

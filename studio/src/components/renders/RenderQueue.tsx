@@ -69,6 +69,7 @@ export interface RenderQueueProps {
   emptyComposition?: boolean;
   /** False when the user selected a composition other than the one open in preview. */
   canBrowserExport?: boolean;
+  selectedComposition?: string;
   /** History fetch failure (null when the last load succeeded). */
   loadError?: string | null;
   /** Retry a failed history load. */
@@ -424,6 +425,7 @@ export const RenderQueue = memo(function RenderQueue({
   isRendering,
   emptyComposition = false,
   canBrowserExport = true,
+  selectedComposition = "index.html",
   loadError,
   onRetryLoad,
   actionError,
@@ -435,6 +437,20 @@ export const RenderQueue = memo(function RenderQueue({
 }: RenderQueueProps) {
   const { t } = useI18n();
   const listRef = useRef<HTMLDivElement>(null);
+  const retrying = useRef(false);
+  const [savingRetry, setSavingRetry] = useState(false);
+  const retryExport = async (retry: NonNullable<RenderJob["retry"]>) => {
+    if (retrying.current) return;
+    retrying.current = true;
+    setSavingRetry(true);
+    try {
+      await onStartRender(retry.format ?? "mp4", retry.quality ?? "standard", retry.resolution ?? "auto",
+        (retry.fps ?? 30) as 24 | 30 | 60, undefined, undefined, "browser");
+    } finally {
+      retrying.current = false;
+      setSavingRetry(false);
+    }
+  };
 
   const mvp = useMvpEditor();
   const sortedJobs = [...jobs].sort((a, b) => b.createdAt - a.createdAt);
@@ -459,7 +475,7 @@ export const RenderQueue = memo(function RenderQueue({
           emptyComposition={emptyComposition}
           canBrowserExport={canBrowserExport}
           onStartRender={onStartRender}
-          isRendering={isRendering}
+          isRendering={isRendering || savingRetry}
           separateExport={!isRendering && jobs.some(job => job.status === "unknown")}
           compositionDimensions={compositionDimensions}
           lastRenderDurationMs={lastRenderDurationMs}
@@ -508,6 +524,8 @@ export const RenderQueue = memo(function RenderQueue({
                 onCancel={() => onCancel?.(job.id)}
                 onRecheck={onRecheck ? () => onRecheck(job.id) : undefined}
                 checking={checking}
+                onRetry={job.interrupted && job.retry?.composition === selectedComposition &&
+                  canBrowserExport && !isRendering && !savingRetry ? () => void retryExport(job.retry!) : undefined}
               />
             ))}
           </div>

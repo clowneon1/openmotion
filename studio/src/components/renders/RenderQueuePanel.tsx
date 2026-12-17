@@ -74,6 +74,7 @@ export const RenderQueuePanel = memo(function RenderQueuePanel() {
           compositionDimensions={current ? compositionDimensions : null}
           isRendering={renderQueue.isRendering}
           emptyComposition={current && renderQueue.emptyComposition}
+          selectedComposition={composition}
           canBrowserExport={current}
         />
       </div>

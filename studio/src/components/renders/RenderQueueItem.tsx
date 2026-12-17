@@ -35,6 +35,8 @@ interface RenderQueueItemProps {
   onCancel: () => void;
   onRecheck?: () => void;
   checking?: boolean;
+  /** Starts the same export again; offered for an interrupted browser export. */
+  onRetry?: () => void;
 }
 
 type FileAccess = 'unchecked' | 'available' | 'unavailable' | 'unknown';
@@ -67,6 +69,7 @@ export const RenderQueueItem = memo(function RenderQueueItem({
   onCancel,
   onRecheck,
   checking = false,
+  onRetry,
 }: RenderQueueItemProps) {
   const { t } = useI18n();
   const chrome = useOptionalWorkspaceChrome();
@@ -434,7 +437,7 @@ export const RenderQueueItem = memo(function RenderQueueItem({
           <IconButton size="sm" variant="plain" aria-label={t('Dismiss')} onClick={() => { dismissExportUpsell(); setUpsellDismissed(true); }} icon={<RemixIcon name="close-line" size={14} />} />
         </div>
       )}
-      {job.status === "failed" && job.error && <div className="mt-2"><ErrorNotice key={job.error} message={job.error} diagnostic={diagnostic} context="export" compact /></div>}
+      {job.status === "failed" && job.error && <div className="mt-2"><ErrorNotice key={job.error} message={job.error} diagnostic={diagnostic} context="export" compact action={job.interrupted && onRetry ? { label: 'Export again', run: onRetry } : undefined} /></div>}
       <StudioToastViewport {...toast} />
     </div>
   );
