@@ -21,6 +21,8 @@ const workspace = {
     { id: "another", title: "Second film" },
   ],
   trashedProjects: [],
+  catalogLoaded: true,
+  catalogError: "",
   status: { projectId: "project" },
   error: "",
   retryConnection: refresh,
@@ -302,6 +304,48 @@ it("exports exactly the selected project ids, including separate rows with the s
     expect(argumentsAt(0).all).toBeUndefined();
   } finally {
     workspace.projects.pop();
+  }
+});
+
+it("waits for the catalog even when project status arrives first", async () => {
+  const previous = workspace.projects;
+  workspace.projects = [];
+  workspace.catalogLoaded = false;
+  try {
+    await act(async () => button("Manage").click());
+    await act(async () => tab("Trash").click());
+    const list = document.querySelector(".om-project-manager-list")!;
+    expect(list.getAttribute("aria-busy")).toBe("true");
+    expect(list.textContent).not.toContain("Trash is empty");
+    workspace.catalogError = "Catalog unavailable";
+    await act(async () => tab("Projects").click());
+    expect(document.querySelector(".om-project-manager-list")?.getAttribute("aria-busy")).toBe(
+      "false",
+    );
+    await act(async () => button("Retry").click());
+    expect(refresh).toHaveBeenCalledOnce();
+  } finally {
+    workspace.projects = previous;
+    workspace.catalogLoaded = true;
+    workspace.catalogError = "";
+  }
+});
+
+it("finishes loading Trash when the catalog has no active projects or status", async () => {
+  const { projects, status } = workspace;
+  workspace.projects = [];
+  workspace.status = null;
+  workspace.trashedProjects = [{ id: "a", title: "Draft A", trashedAt: 1 }];
+  try {
+    await act(async () => button("Manage").click());
+    await act(async () => tab("Trash").click());
+    expect(document.querySelector(".om-project-manager-list")?.getAttribute("aria-busy")).toBe(
+      "false",
+    );
+    expect(choice("Select Draft A")).toBeDefined();
+    expect(refresh).not.toHaveBeenCalled();
+  } finally {
+    Object.assign(workspace, { projects, status });
   }
 });
 

@@ -22,6 +22,7 @@ export type WorkspaceStatus = {
 export type ProjectCatalog = {
   activeId: string;
   projects: SavedProject[];
+  trashedProjects?: SavedProject[];
   sessions?: CreativeSession[];
   activeSessionId?: string;
 };

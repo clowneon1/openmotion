@@ -168,6 +168,28 @@ it.for([undefined, "/motion/_svc"])(
   },
 );
 
+it.for([undefined, "/motion/_svc"])(
+  "loads separate project trash and removes restored projects on refresh (%s)",
+  async (base, { onTestFinished }) => {
+    onTestFinished(connectServiceBase(base));
+    const path = `${base ?? ""}/motion-api/projects`;
+    const live = { id: first, title: "Live" };
+    const restored = { id: second, title: "Draft" };
+    const removed = { ...restored, trashedAt: 10 };
+    let catalog = { projects: [live], trashedProjects: [removed] };
+    fetcher.mockImplementation(async (url: string) =>
+      Response.json(url === path ? catalog : status),
+    );
+    await mount(async () => {});
+    expect(workspace.projects).toEqual([live]);
+    expect(workspace.trashedProjects).toEqual([removed]);
+    catalog = { projects: [live, restored], trashedProjects: [] };
+    await act(async () => workspace.retryConnection());
+    expect(workspace.projects).toEqual([live, restored]);
+    expect(workspace.trashedProjects).toEqual([]);
+  },
+);
+
 it("keeps drafts and mixed sessions in recent conversations but hides sessions with only trashed projects", async () => {
   const live = { id: first, title: "Live" },
     removed = { id: second, title: "Removed", trashedAt: 10 };
