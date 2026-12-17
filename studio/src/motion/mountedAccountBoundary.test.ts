@@ -1,6 +1,6 @@
 import { buildProjectApiPath } from "../utils/projectRouting";
 // @vitest-environment happy-dom
-import { hostOk } from "@opendesignai/contracts";
+import { hostErr, hostOk, type HostInvokeResult } from "@opendesignai/contracts";
 import { createFakeHost } from "@opendesignai/contracts/testing";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { connectServiceBase } from "../../../shared/motion-service-url";
@@ -234,10 +234,12 @@ function mountForConfirmation(withHook = true) {
   // Exercise the real mount and runtime request without starting the React tree.
   const storage = Promise.withResolvers<ReturnType<typeof hostOk<{ value: null }>>>();
   const pausedAtReport: boolean[] = [];
-  const report = vi.fn((_failure: unknown) => {
-    pausedAtReport.push(serviceReadsPaused());
-    return hostOk({ handled: true });
-  });
+  const report = vi.fn(
+    async (_failure: unknown): Promise<HostInvokeResult<{ handled: boolean }>> => {
+      pausedAtReport.push(serviceReadsPaused());
+      return hostOk({ handled: true });
+    },
+  );
   const host = createFakeHost({
     product: "motion",
     state: { account: { state: "signed-in", user: { id: "same" } } },
@@ -246,8 +248,7 @@ function mountForConfirmation(withHook = true) {
       "session@1": { reportAuthFailure: report },
     },
   });
-  const stop = vi.fn();
-  const onSessionConfirmed = vi.fn((_listener: () => void) => stop);
+  const onSessionConfirmed = vi.fn((_listener: () => void) => vi.fn());
   const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ previewOrigin: null }));
   vi.stubGlobal("fetch", fetcher);
   const ctx = host.context();
@@ -263,7 +264,7 @@ function mountForConfirmation(withHook = true) {
     report,
     pausedAtReport,
     resumed,
-    stop,
+    latestStop: () => onSessionConfirmed.mock.results.at(-1)!.value,
     host,
     fetcher,
     onSessionConfirmed,
@@ -271,8 +272,13 @@ function mountForConfirmation(withHook = true) {
       expect(onSessionConfirmed).toHaveBeenCalled();
       return onSessionConfirmed.mock.calls.at(-1)![0];
     },
-    async respond(status = 503, state = "unavailable", method = "GET") {
-      fetcher.mockResolvedValueOnce(Response.json({ state }, { status }));
+    async respond(
+      status = 503,
+      failure: string | { code: string } = "unavailable",
+      method = "GET",
+    ) {
+      const body = typeof failure === "string" ? { state: failure } : failure;
+      fetcher.mockResolvedValueOnce(Response.json(body, { status }));
       await serviceFetch(buildProjectApiPath("p"), { method });
     },
     async unmount() {
@@ -319,7 +325,7 @@ it("registers before the first request, reports a 503 immediately and never repl
   expect(app.resumed).toHaveBeenCalledOnce();
   expect(app.fetcher).toHaveBeenCalledTimes(3);
   await app.unmount();
-  expect(app.stop).toHaveBeenCalledOnce();
+  expect(app.latestStop()).toHaveBeenCalledOnce();
 });
 
 it("ignores confirmation for a superseded unavailable report", async ({ onTestFinished }) => {
@@ -327,13 +333,20 @@ it("ignores confirmation for a superseded unavailable report", async ({ onTestFi
   onTestFinished(app.unmount);
   await app.respond();
   const old = app.listener();
+  const firstStop = app.latestStop();
   vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6000);
   await app.respond();
   expect(app.report).toHaveBeenCalledTimes(2);
+  expect(firstStop).toHaveBeenCalledOnce();
+  const lastStop = app.latestStop();
+  expect(lastStop).not.toHaveBeenCalled();
   old();
   expect(serviceReadsPaused()).toBe(true);
   app.listener()();
   expect(app.resumed).toHaveBeenCalledOnce();
+  await app.unmount();
+  expect(firstStop).toHaveBeenCalledOnce();
+  expect(lastStop).toHaveBeenCalledOnce();
 });
 
 it("rejects a stale confirmation after another pause, account change or remount", async ({
@@ -380,3 +393,104 @@ it.for(["signed-out", "expired", "account_mismatch", "workspace_mismatch"])(
     expect(app.resumed).not.toHaveBeenCalled();
   },
 );
+
+it.for(["account change", "non-gateway 503"])(
+  "isolates the first gateway pause after a preceding %s",
+  async (event, { onTestFinished }) => {
+    const app = mountForConfirmation();
+    onTestFinished(app.unmount);
+    const old = app.listener();
+    const stop = app.latestStop();
+    if (event === "account change") {
+      app.host.emit("session@1", "accountChanged", { state: "signed-in", user: { id: "next" } });
+      expect(stop).toHaveBeenCalledOnce();
+    } else {
+      await app.respond(503, { code: "AUTH_UNAVAILABLE" });
+      expect(app.report.mock.calls[0]?.[0]).toMatchObject({
+        status: 503,
+        code: "AUTH_UNAVAILABLE",
+      });
+    }
+    expect(serviceReadsPaused()).toBe(false);
+    await app.respond();
+    old();
+    expect(serviceReadsPaused()).toBe(true);
+    expect(stop).toHaveBeenCalledOnce();
+    expect(app.resumed).not.toHaveBeenCalled();
+    app.listener()();
+    expect(app.resumed).toHaveBeenCalledOnce();
+    expect(serviceReadsPaused()).toBe(false);
+    await app.unmount();
+    for (const subscription of app.onSessionConfirmed.mock.results) {
+      expect(subscription.value).toHaveBeenCalledOnce();
+    }
+  },
+);
+
+it.for(["unhandled", "failed", "rejected"])(
+  "falls back to read recovery when the shell report is %s",
+  async (outcome, { onTestFinished }) => {
+    const app = mountForConfirmation();
+    onTestFinished(app.unmount);
+    app.report.mockImplementationOnce(async () => {
+      if (outcome === "rejected") throw new Error("Bridge unavailable");
+      if (outcome === "failed") return hostErr("INVALID_PARAMS", "Unsupported");
+      return hostOk({ handled: false });
+    });
+    await app.respond();
+    await vi.waitFor(() => expect(app.resumed).toHaveBeenCalledOnce());
+    expect(serviceReadsPaused()).toBe(false);
+    await app.respond();
+    expect(serviceReadsPaused()).toBe(true);
+    app.listener()();
+    expect(app.resumed).toHaveBeenCalledTimes(2);
+  },
+);
+
+it.for(["WORKSPACE_FORBIDDEN", "account_mismatch", "workspace_mismatch"])(
+  "distinguishes a code-only 403 %s during a pending recheck",
+  async (code, { onTestFinished }) => {
+    const app = mountForConfirmation();
+    onTestFinished(app.unmount);
+    await app.respond();
+    const confirm = app.listener();
+    await app.respond(403, { code });
+    expect(serviceReadsPaused()).toBe(true);
+    confirm();
+    expect(serviceReadsPaused()).toBe(code !== "WORKSPACE_FORBIDDEN");
+    expect(app.resumed).toHaveBeenCalledTimes(code === "WORKSPACE_FORBIDDEN" ? 1 : 0);
+  },
+);
+
+it("runs a manual read retry when confirmation arrives during account refresh", async ({
+  onTestFinished,
+}) => {
+  const app = mountForConfirmation();
+  onTestFinished(app.unmount);
+  await app.respond();
+  const retry = vi.fn();
+  const pending = retryServiceRead(retry);
+  app.listener()();
+  await pending;
+  expect(app.host.calls).toContainEqual(
+    expect.objectContaining({ method: "getAccount", params: { refresh: true } }),
+  );
+  expect(retry).toHaveBeenCalledOnce();
+  expect(serviceReadsPaused()).toBe(false);
+});
+
+it("does not use a failed report to clear a newer account block", async ({ onTestFinished }) => {
+  const app = mountForConfirmation();
+  onTestFinished(app.unmount);
+  const report = Promise.withResolvers<HostInvokeResult<{ handled: boolean }>>();
+  app.report.mockImplementationOnce(() => report.promise);
+  await app.respond();
+  await app.respond(403, { code: "account_mismatch" });
+  report.resolve(hostOk({ handled: false }));
+  const retry = vi.fn();
+  await retryServiceRead(retry);
+  expect(retry).not.toHaveBeenCalled();
+  app.listener()();
+  expect(serviceReadsPaused()).toBe(true);
+  expect(app.resumed).not.toHaveBeenCalled();
+});

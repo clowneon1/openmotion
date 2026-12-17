@@ -20,26 +20,21 @@ type ServiceSession = {
 };
 let session: ServiceSession | undefined;
 
-function createConfirmationSubscription(host: SessionConfirmationHost) {
-  function subscribe() {
-    const listener: { resume?: () => void; stop?: () => void } = {};
-    listener.stop = host.onSessionConfirmed?.(() => listener.resume?.());
-    return listener;
+function createConfirmationSubscription(host: SessionConfirmationHost, current: ServiceSession) {
+  // Even an unpaused mount can receive a late confirmation for a non-gateway 503.
+  function subscribe(owner: ServiceSession, pause?: ReadPause) {
+    return host.onSessionConfirmed?.(() => {
+      if (!owner.accountBlocked) resume(owner, pause);
+    });
   }
 
-  let active = subscribe();
+  let stop = subscribe(current);
   return {
-    bindPause(current: ServiceSession, pause: ReadPause) {
-      // A queued callback must still refer to its original pause after a second outage.
-      if (active.resume) {
-        active.stop?.();
-        active = subscribe();
-      }
-      active.resume = () => {
-        if (!current.accountBlocked) resume(current, pause);
-      };
+    bind(owner: ServiceSession, pause?: ReadPause) {
+      stop?.();
+      stop = subscribe(owner, pause);
     },
-    stop: () => active.stop?.(),
+    stop: () => stop?.(),
   };
 }
 
@@ -55,7 +50,8 @@ export function connectServiceSession(client: ShellSdk["session"]) {
     },
     {
       watchConfirmation(host: SessionConfirmationHost) {
-        if (host.onSessionConfirmed) current.confirmation = createConfirmationSubscription(host);
+        if (host.onSessionConfirmed)
+          current.confirmation = createConfirmationSubscription(host, current);
       },
     },
   );
@@ -64,6 +60,7 @@ export function connectServiceSession(client: ShellSdk["session"]) {
 export function serviceAccountChanged(client: ShellSdk["session"], state: string) {
   if (session && client === mountedServiceSession()) {
     session = { ...session, accountBlocked: state !== "signed-in", pause: undefined };
+    session.confirmation?.bind(session);
   }
 }
 
@@ -154,7 +151,7 @@ async function notifySession(current: ServiceSession, status: number, response?:
     pause = { state, reportedAt };
     current.pause = pause;
     if (state === "unavailable" && !current.accountBlocked) {
-      current.confirmation?.bindPause(current, pause);
+      current.confirmation?.bind(current, pause);
     }
   }
   // Report only the bounded machine code, never service messages or request URLs.
@@ -173,7 +170,9 @@ async function reportFailure(
   } catch {
     console.warn("Motion could not report the service status to the shell", status);
   }
-  if (!current.confirmation) resume(current, pause);
+  if (!current.confirmation || (pause?.state === "unavailable" && !current.accountBlocked)) {
+    resume(current, pause);
+  }
 }
 
 export function observeServiceStatus(target: string, deferUnauthorized = false) {
