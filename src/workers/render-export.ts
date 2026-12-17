@@ -11,6 +11,7 @@ import type { ExecutionCompletion } from '../render-execution/results.ts';
 import { MAX_RENDER_INPUT_BYTES } from '../render-execution/contract.ts';
 import { runIsolatedExport, runIsolatedThumbnail, verifyIsolatedExport } from '../render-execution/broker-operations.ts';
 import {
+  ScratchLimitError,
   pluginRoot,
   resolveTemplateDefaultFps,
   runHyperframesIsolated,
@@ -37,7 +38,7 @@ import { asUpdate } from '../db/helpers.ts';
 import { jobs } from '../db/schema/jobs.ts';
 import { projectFiles, projectVersionFiles } from '../db/schema/project-files.ts';
 import { workRounds } from '../db/schema/projects.ts';
-import { removeWorkDir, sampleStorage } from '../infra/temp-storage.ts';
+import { allocatedBytes, removeWorkDir, sampleStorage } from '../infra/temp-storage.ts';
 import type { Logger } from '../infra/logger.ts';
 import { cancelChannel, jobChannel, projectChannel, type RedisEventBus } from '../infra/redis.ts';
 import {
@@ -49,6 +50,7 @@ import { resolveBlobStorageKey } from '../services/project-files-service.ts';
 import type { BlobScope } from '../contracts/storage.ts';
 import { mimeTypeForExportFormat } from '../services/export-service.ts';
 import {
+  RENDER_FONT_CACHE_DIR,
   assertRenderSubprocessEnvClean,
   buildRenderSubprocessEnv,
   injectStudioRenderParityIntoHydratedDir,
@@ -248,8 +250,9 @@ export interface RenderExportDeps {
   }) => Promise<void>;
 }
 
-class ScratchLimitError extends Error {
-  constructor() { super('Export exceeded its temporary scratch space budget'); }
+// Leave 768 MiB for sampling delay, I/O bursts and shutdown on a 10 GiB volume.
+export function renderScratchBudget(total = 9472 * 1024 ** 2, concurrency = 1, sharedBytes = 0): number {
+  return Math.max(0, Math.floor((total - sharedBytes) / Math.max(1, concurrency)));
 }
 
 export interface RenderHealthHeartbeatHandle {
@@ -415,14 +418,14 @@ export async function hydrateSnapshotFilesToDir(params: {
     let cursor = 0;
     const workerCount = Math.min(HYDRATION_CONCURRENCY, Math.max(1, batch.length));
 
-    let failed = false;
+    const failure = new AbortController();
+    const signal = params.signal ? AbortSignal.any([params.signal, failure.signal]) : failure.signal;
     const runWorker = async () => {
-      while (!failed) {
+      while (!signal.aborted) {
         const idx = cursor;
         cursor += 1;
         if (idx >= batch.length) return;
         const file = batch[idx];
-        params.signal?.throwIfAborted();
 
         // Strict path normalization & directory containment check (zero path traversal).
         const safeRelPath = projectPath(file.path, true);
@@ -442,7 +445,9 @@ export async function hydrateSnapshotFilesToDir(params: {
           await acquireLargeSlot();
         }
         try {
-          const { stream } = await params.storage.getObjectStream(s3Key);
+          // A slot may be released by a failed sibling. Do not start another download.
+          signal.throwIfAborted();
+          const { stream } = await params.storage.getObjectStream(s3Key, undefined, signal);
           // Patch IDs are logical revisions. The storage reader validates their base digest
           // and each splice. Physical CAS objects also verify their content hash here.
           const hash = file.blobScope === 'patch' ? null : createHash('sha256');
@@ -459,7 +464,7 @@ export async function hydrateSnapshotFilesToDir(params: {
               callback(null, buf);
             },
           });
-          await pipeline(stream, hasher, createWriteStream(destPath, { mode: 0o600 }), { signal: params.signal });
+          await pipeline(stream, hasher, createWriteStream(destPath, { mode: 0o600 }), { signal });
           const actualSha = hash?.digest('hex');
           if (transferred !== file.sizeBytes || (actualSha && actualSha !== file.sha256)) {
             const detail = transferred !== file.sizeBytes
@@ -472,6 +477,7 @@ export async function hydrateSnapshotFilesToDir(params: {
             );
           }
         } catch (error) {
+          failure.abort(error);
           await rm(destPath, { force: true }).catch(() => {});
           throw error;
         } finally {
@@ -483,10 +489,9 @@ export async function hydrateSnapshotFilesToDir(params: {
     };
 
     // Do not let sibling downloads recreate files after the job's finally block.
-    const results = await Promise.allSettled(Array.from({ length: workerCount }, () =>
-      runWorker().catch(error => { failed = true; throw error; })));
-    const failure = results.find(result => result.status === 'rejected');
-    if (failure) throw failure.reason;
+    await Promise.allSettled(Array.from({ length: workerCount }, () =>
+      runWorker().catch(error => failure.abort(error))));
+    signal.throwIfAborted();
   };
 
   let hydratedCount = 0;
@@ -677,8 +682,8 @@ export async function processExportRenderJob(
   const outputFilePath = path.join(outputDir, isolated ? `artifact-0.${format}` : safeOutputName);
   const abortController = new AbortController();
   const startedMs = Date.now();
-  const scratchLimit = isolated ? undefined :
-    Math.floor((deps.scratchLimitBytes ?? 8 * 1024 ** 3) / Math.max(1, deps.concurrency ?? 1));
+  const fontCacheDir = deps.tmpBaseDir ? path.join(deps.tmpBaseDir, 'hf-font-cache') : RENDER_FONT_CACHE_DIR;
+  const budget = (shared: number) => renderScratchBudget(deps.scratchLimitBytes, deps.concurrency, shared);
   let stopGuard: (() => void) | undefined;
   let unsubscribeCancel: (() => Promise<void>) | null = null;
   let claimed = false;
@@ -916,13 +921,20 @@ export async function processExportRenderJob(
       mkdir(outputDir, { recursive: true, mode: 0o700 }),
     ]);
 
-    if (scratchLimit !== undefined && process.platform === 'linux') {
-      stopGuard = sampleStorage(renderRootDir, 2000, deps.logger, bytes => {
-        if (bytes > scratchLimit && !abortController.signal.aborted) {
-          deps.logger.warn('Export exceeded scratch budget', { bytes, scratchLimit });
+    let scratchLimit: number | undefined;
+    if (!isolated && process.platform === 'linux') {
+      const initialShared = await allocatedBytes(fontCacheDir).catch(() => {
+        deps.logger.warn('Cannot measure shared render font cache');
+        return 0;
+      });
+      scratchLimit = budget(initialShared);
+      stopGuard = sampleStorage(renderRootDir, 2000, deps.logger, (bytes, sharedBytes) => {
+        const limit = budget(sharedBytes);
+        if (bytes > limit && !abortController.signal.aborted) {
+          deps.logger.warn('Export exceeded scratch budget', { bytes, sharedBytes, scratchLimit: limit });
           abortController.abort(new ScratchLimitError());
         }
-      });
+      }, fontCacheDir);
     }
     const snapshotRows = await deps.db
       .select({
@@ -977,6 +989,7 @@ export async function processExportRenderJob(
     let renderArgs: string[] = [];
     if (!isolated) {
       renderEnv = buildRenderSubprocessEnv({
+        fontCacheDir,
         ephemeralHomeDir,
         ephemeralTmpDir,
         sourceEnv: deps.sourceEnv,

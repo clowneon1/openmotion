@@ -2,7 +2,7 @@
 // Keep its parsing, retries and embedding intact. Patch only the API image until
 // upstream exposes a diskless option. Fail the build on any upstream drift.
 import { createHash } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { copyFile, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const file = path.join(process.argv[2] ?? 'node_modules/@hyperframes/core', 'dist/fonts/deterministicFonts.js');
@@ -20,31 +20,18 @@ function replaceSection(start, end, replacement) {
 
 // Keys include family, style, weight and URL subset. Limit both bytes and entry count.
 replaceSection('function fontCacheDir(slug)', '// A short, stable discriminator', `
-const fontBytes = new Map();
-let retainedBytes = 0;
-const fontLimit = 16 * 1024 * 1024;
-function fontCacheDir(slug) { return slug; }
-function rememberFont(key, bytes) {
-    if (bytes.length > fontLimit || fontBytes.has(key)) return;
-    while (fontBytes.size >= 4096 || retainedBytes + bytes.length > fontLimit) {
-        const oldest = fontBytes.keys().next().value;
-        retainedBytes -= fontBytes.get(oldest).length;
-        fontBytes.delete(oldest);
-    }
-    fontBytes.set(key, bytes);
-    retainedBytes += bytes.length;
-}`);
+import { createFontCache } from './preview-font-cache.mjs';
+const fontBytes = createFontCache();
+function fontCacheDir(slug) { return slug; }`);
 replaceSection('    tally.total += 1;\n    try {\n        const cached = `data:font/woff2', '    const woff2What', `
     tally.total += 1;
     const cached = fontBytes.get(cachePath);
     if (cached) {
-        fontBytes.delete(cachePath);
-        fontBytes.set(cachePath, cached);
         return "data:font/woff2;base64," + cached.toString("base64");
     }`);
 replaceSection('        // wx = O_CREAT|O_EXCL', '    catch (err)', `
         const bytes = Buffer.from(fontResult.body);
-        rememberFont(cachePath, bytes);
+        fontBytes.set(cachePath, bytes, options.fontBatch);
         tally.fetchedOk += 1;
         return "data:font/woff2;base64," + bytes.toString("base64");
     }`);
@@ -57,8 +44,11 @@ replaceSection('        if (err.code === "EEXIST")', 'const googleFontCssCache =
 replaceSection('const GOOGLE_FONT_CSS_CACHE_DIR', '/** Rejects with', `
 export function _clearGoogleFontCssCacheForTests() { googleFontCssCache.clear(); }`);
 replaceSection('    const cached = shared ? null', '    attempt.cssCache', '');
-source = source.replace('writeCachedGoogleFontCss(url, result.body, result.response.status);', '')
+source = source.replace('const fetchOptions = {', 'const fetchOptions = { fontBatch: Symbol(),')
+  .replace('writeCachedGoogleFontCss(url, result.body, result.response.status);', '')
   .replace('shared.catch(() => googleFontCssCache.delete(key));',
     'shared.then(() => googleFontCssCache.delete(key), () => googleFontCssCache.delete(key));')
   .replace(' (cached to ${fontCacheDir(slug)})', '');
+await copyFile(new URL('../src/infra/preview-font-cache.mjs', import.meta.url),
+  path.join(path.dirname(file), 'preview-font-cache.mjs'));
 await writeFile(file, source);

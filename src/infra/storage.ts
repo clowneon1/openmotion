@@ -496,10 +496,12 @@ export class StorageService implements StoragePort {
     return Buffer.concat(chunks);
   }
 
-  async getObjectStream(key: string, range?: string): Promise<ObjectStreamResult> {
+  async getObjectStream(key: string, range?: string, signal?: AbortSignal): Promise<ObjectStreamResult> {
+    signal?.throwIfAborted();
     const address = revisionAddress(key);
     if (address) {
       const bytes = await this.revisionStore().read(...address);
+      signal?.throwIfAborted();
       const slice = range ? singleByteRange(range, bytes.length) : undefined;
       if (slice === null) throw new CloudError('INVALID_ARGUMENT', 'Requested byte range is not satisfiable.', { status: 416 });
       if (slice) return { stream: Readable.from([bytes.subarray(slice.start, slice.end)]),
@@ -512,6 +514,7 @@ export class StorageService implements StoragePort {
         Key: key,
         ...(range ? { Range: range } : {}),
       }),
+      { abortSignal: signal },
     );
     if (!response.Body) {
       throw new CloudError('STORAGE_ERROR', `Empty S3 stream body for ${key}`, { status: 502 });

@@ -293,7 +293,7 @@ describe('worker-render Security Boundary: buildRenderSubprocessEnv & Isolated S
     assert.equal(env.HYPERFRAMES_GSAP_WRITER, 'acorn');
     assert.equal(env.HYPERFRAMES_PREVIEW_HOST, '127.0.0.1');
     assert.equal(env.HYPERFRAMES_RENDER_DETACHED, '1');
-    assert.equal(env.HYPERFRAMES_FONT_CACHE_DIR, '/tmp/om-render-test/home/.cache/fonts');
+    assert.equal(env.HYPERFRAMES_FONT_CACHE_DIR, '/tmp/hf-font-cache');
     assert.equal(env.HYPERFRAMES_CACHE_DIR, '/tmp/om-render-test/home/.cache');
     assert.equal(env.HYPERFRAMES_CONFIG_DIR, '/tmp/om-render-test/home/.config');
     assert.equal(env.CONTAINER, 'true');
@@ -1929,4 +1929,75 @@ it('isolated lease loss finalizes a persisted cancellation that wins the termina
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+describe('render scratch admission and cancellation', () => {
+  it('reserves shared font bytes once and divides the rest across concurrent jobs', async () => {
+    const { renderScratchBudget } = await import('../../src/workers/render-export.ts');
+    const mib = 1024 ** 2;
+    assert.equal(renderScratchBudget(undefined, 1, 0), 9472 * mib);
+    assert.equal(renderScratchBudget(undefined, 2, 128 * mib), 4672 * mib);
+    assert.equal(renderScratchBudget(1000, 3, 6), 331);
+    assert.equal(renderScratchBudget(1000, 4, 1500), 0);
+  });
+
+  it('rejects an oversized hydration batch before fetching the first object', async () => {
+    const projectDir = await mkdtemp(path.join(os.tmpdir(), 'om-preflight-'));
+    try {
+      const storage = new MemoryStorage();
+      let reads = 0;
+      storage.getObjectStream = async () => { reads++; throw new Error('unexpected read'); };
+      await assert.rejects(hydrateSnapshotFilesToDir({
+        storage, workspaceId: WID_A, projectDir, compositionPath: 'index.html',
+        files: ['index.html', 'style.css'].map(name => ({
+          path: name, blobScope: 'workspace', sha256: sha256(name), mimeType: 'text/plain', sizeBytes: 10,
+        })), scratchLimitBytes: 19,
+      }), /scratch space/i);
+      assert.equal(reads, 0);
+    } finally {
+      await rm(projectDir, { recursive: true, force: true });
+    }
+  });
+
+  it('aborts an active sibling on a read failure and skips queued large files', async () => {
+    const projectDir = await mkdtemp(path.join(os.tmpdir(), 'om-read-failure-'));
+    try {
+      const storage = new MemoryStorage();
+      let reads = 0;
+      const sibling = new Readable({ read() {} });
+      const fallback = setTimeout(() => sibling.push(null), 1500);
+      let interrupted = false;
+      sibling.once('close', () => { interrupted = !sibling.readableEnded; clearTimeout(fallback); });
+      storage.getObjectStream = async () => {
+        if (++reads === 1) return { stream: sibling, contentLength: 12 * 1024 ** 2 };
+        throw new Error('source failed');
+      };
+      await assert.rejects(hydrateSnapshotFilesToDir({
+        storage, workspaceId: WID_A, projectDir, compositionPath: 'index.html',
+        files: ['a', 'b', 'c', 'd'].map(name => ({
+          path: name, blobScope: 'workspace', sha256: sha256(name), mimeType: 'text/plain', sizeBytes: 12 * 1024 ** 2,
+        })),
+      }), /source failed/);
+      assert.equal(reads, 2);
+      assert.equal(interrupted, true);
+    } finally {
+      await rm(projectDir, { recursive: true, force: true });
+    }
+  });
+
+  it('kills the export group immediately only for scratch exhaustion', { skip: process.platform !== 'linux' }, async () => {
+    const { ScratchLimitError } = await import('../../hyperframes.ts');
+    for (const limit of [true, false]) {
+      const controller = new AbortController();
+      const lines: string[] = [];
+      const reason = limit ? new ScratchLimitError() : new Error('ordinary cancel');
+      await assert.rejects(executeIsolated(process.execPath, ['-e',
+        "process.on('SIGTERM', () => { console.log('term'); process.exit(0) }); console.log('ready'); setInterval(() => {}, 1000)",
+      ], os.tmpdir(), {
+        env: {}, signal: controller.signal, timeoutMs: 5000,
+        onStdoutLine: line => { lines.push(line); if (line === 'ready') controller.abort(reason); },
+      }), /COMMAND_CANCELLED/);
+      assert.deepEqual(lines, limit ? ['ready'] : ['ready', 'term']);
+    }
+  });
 });

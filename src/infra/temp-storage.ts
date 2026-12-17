@@ -14,7 +14,7 @@ export async function allocatedBytes(root: string): Promise<number> {
   const { stdout } = await run('du', ['-skx', '--', root], { timeout: 10_000, env: { LC_ALL: 'C' } })
     .catch(error => {
       if (error.code === 1 && error.stderr && error.stderr.trim().split('\n')
-        .every((line: string) => line.endsWith('No such file or directory'))) return { stdout: String(error.stdout) };
+        .every((line: string) => line.endsWith('No such file or directory'))) return { stdout: String(error.stdout || '0\t') };
       throw error;
     });
   const kib = /^(\d+)\s/.exec(stdout)?.[1];
@@ -22,13 +22,28 @@ export async function allocatedBytes(root: string): Promise<number> {
   return Number(kib) * 1024;
 }
 
-export function sampleStorage(root: string, intervalMs: number, logger: Logger, report: (bytes: number) => void) {
+export function sampleStorage(
+  root: string, intervalMs: number, logger: Logger,
+  report: (bytes: number, sharedBytes: number) => void, sharedRoot?: string,
+) {
   let stopped = false;
   let timer: NodeJS.Timeout | undefined;
+  let lastSharedBytes = 0;
+  const measureShared = async (dir: string) => {
+    try {
+      lastSharedBytes = await allocatedBytes(dir);
+    } catch {
+      // A bad shared sample must not disable the per-job guard.
+      if (!stopped) logger.warn('Cannot measure shared render font cache');
+    }
+    return lastSharedBytes;
+  };
   const sample = async () => {
     try {
-      const bytes = await allocatedBytes(root);
-      if (!stopped) report(bytes);
+      const [bytes, sharedBytes] = await Promise.all([
+        allocatedBytes(root), sharedRoot ? measureShared(sharedRoot) : 0,
+      ]);
+      if (!stopped) report(bytes, sharedBytes);
     } catch {
       if (!stopped) logger.warn('Temporary storage measurement failed');
     } finally {
@@ -52,10 +67,13 @@ export async function removeWorkDir(root: string, logger?: Logger): Promise<bool
 
 // Only used before starting consumers in a pod with its own emptyDir.
 export async function sweepMediaTempDirs(root: string, logger: Logger) {
-  const uuid = '[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}';
+  const uuid = '[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}';
   const owned = new RegExp('^om-(?:(?:ingest|probe|imgthumb|peaks|loudness|freeze|read|inline-preview)-' +
     uuid + '|(?:sprite|proxy)-[a-f0-9]{12}-' + uuid + '|gen-' + uuid + '-' + uuid + ')$');
-  const entries = await readdir(root, { withFileTypes: true });
+  const entries = await readdir(root, { withFileTypes: true }).catch(error => {
+    logger.warn('Cannot scan stale media directories', { code: error.code });
+    return [];
+  });
   for (const entry of entries) {
     if (entry.isDirectory() && owned.test(entry.name)) {
       await removeWorkDir(path.join(root, entry.name), logger);
@@ -63,13 +81,25 @@ export async function sweepMediaTempDirs(root: string, logger: Logger) {
   }
 }
 
+export function createUsageReporter(logger: Logger) {
+  let previous: number | undefined;
+  let loggedAt = 0;
+  return (bytes: number, now: number) => {
+    if (previous !== undefined && Math.abs(bytes - previous) < 4 * 1024 ** 2 && now - loggedAt < 300_000) return;
+    previous = bytes;
+    loggedAt = now;
+    logger.info('Temporary storage usage', { openmotion_tmp_used_bytes: bytes });
+  };
+}
+
 export function startTempMetrics(logger: Logger, port?: number, root = tmpdir()) {
   let last = 0;
   let usage = 0;
+  const report = createUsageReporter(logger);
   const stop = process.platform === 'linux' ? sampleStorage(root, 15_000, logger, bytes => {
     last = Date.now();
     usage = bytes;
-    logger.info('Temporary storage usage', { openmotion_tmp_used_bytes: bytes });
+    report(bytes, last);
   }) : () => {};
   // Independent of the public Hono router. Enable only on a private scrape port.
   const server = port === undefined ? undefined : createServer((request, response) => {
@@ -79,6 +109,16 @@ export function startTempMetrics(logger: Logger, port?: number, root = tmpdir())
     response.end('# TYPE openmotion_tmp_used_bytes gauge\nopenmotion_tmp_used_bytes ' + usage + '\n');
   });
   server?.on('error', () => logger.warn('Temporary storage metrics listener unavailable'));
-  server?.listen(port, '0.0.0.0').unref();
-  return { server, close: () => { stop(); server?.close(); } };
+  const ready = server && new Promise<void>(resolve => {
+    server.once('error', () => resolve());
+    server.listen(port, '0.0.0.0', resolve).unref();
+  });
+  return {
+    server,
+    async close() {
+      stop();
+      await ready;
+      if (server?.listening) await new Promise<void>(resolve => server.close(() => resolve()));
+    },
+  };
 }

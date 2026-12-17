@@ -25,6 +25,11 @@ const optionalNonEmptyString = z.preprocess((value) => {
   return value;
 }, z.string().min(1).optional());
 
+function optionalPositiveInteger(max = Number.MAX_SAFE_INTEGER) {
+  return z.preprocess(value => typeof value === 'string' && value.trim() === '' ? undefined : value,
+    z.coerce.number().int().positive().max(max).optional());
+}
+
 const optionalUrl = z.preprocess((value) => {
   if (typeof value === 'string') {
     const trimmed = value.trim();
@@ -118,8 +123,8 @@ const rawConfigSchema = z.object({
   PRISM_GAME_CACHE_DIR: optionalNonEmptyString,
   CATALOG_FILMSTRIP_AUTO_BAKE: booleanEnv.default(true),
   PREVIEW_TOKEN_TTL_SEC: z.coerce.number().int().positive().default(900),
-  TMP_METRICS_PORT: z.coerce.number().int().min(1).max(65535).optional(),
-  RENDER_SCRATCH_LIMIT_BYTES: z.coerce.number().int().positive().optional(),
+  TMP_METRICS_PORT: optionalPositiveInteger(65535),
+  RENDER_SCRATCH_LIMIT_BYTES: optionalPositiveInteger(),
   PORT: z.coerce.number().int().min(1).max(65535).default(4173),
   BIND_HOST: z.string().min(1).default('0.0.0.0'),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),

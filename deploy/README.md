@@ -19,20 +19,25 @@ Both `api` and `worker-render` bake the exact same `/app/fonts/` catalog (bundle
 
 Give each pod a private writable temporary directory. The API image applies
 [the pinned font patch](../scripts/patch-api-font-cache.mjs) at build time.
-Preview requests reuse Redis stylesheets and a per-process WOFF2 LRU (16 MiB,
-4,096 entries). Recheck the patch when upgrading Hyperframes. If enabling the
+Preview requests reuse Redis stylesheets and a per-process segmented WOFF2 LRU
+(128 MiB, 4,096 entries). Frequently reused subsets can occupy up to 75% of
+each limit. Recheck the patch when upgrading Hyperframes. If enabling the
 optional Prism game catalog, set `PRISM_GAME_CACHE_DIR` to a dedicated volume
 with room for its 2.5 GiB retention budget and concurrent staging.
 
-Legacy Linux exports share an 8 GiB budget (`RENDER_SCRATCH_LIMIT_BYTES`)
-divided by render concurrency. The worker checks selected input sizes before
-each hydration batch and samples the job directory every two seconds during
-hydration and rendering. An overrun fails the export with `EXPORT_SCRATCH_LIMIT`.
-Leave headroom for bursts, sampling time and other files. Keep the volume limit
-above the budget. Job cleanup also discards the render subprocess font cache.
+Legacy Linux exports share a 9.25 GiB budget (`RENDER_SCRATCH_LIMIT_BYTES`).
+The worker subtracts the shared `/tmp/hf-font-cache` usage, then divides the
+remainder by render concurrency. It checks selected input sizes before each
+hydration batch and samples both directories during hydration and rendering,
+waiting two seconds between scans. Exceeding the budget terminates the export
+process group immediately and fails the job with `EXPORT_SCRATCH_LIMIT`.
+Keep volume headroom for bursts, scan time and other files. A conservative
+budget can reject a job that would have fit in the remaining volume space.
 Kubernetes media workers remove abandoned job directories before consuming jobs.
 
-API and workers log `openmotion_tmp_used_bytes` every 15 seconds. Set
+API and workers sample `openmotion_tmp_used_bytes` every 15 seconds. They log
+the first sample, changes of at least 4 MiB since the last log and a heartbeat
+after five minutes without a log. Set
 `TMP_METRICS_PORT` to a separate, network-restricted port to opt into
 Prometheus scraping at `GET /metrics` on each pod. The listener binds all IPv4
 interfaces without authentication. Keep it off public ingress. Missing or stale

@@ -75,6 +75,8 @@ export const FORBIDDEN_RENDER_ENV_PATTERNS: readonly RegExp[] = [
   /(SECRET|TOKEN|PASSWORD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL)/i,
 ];
 
+export const RENDER_FONT_CACHE_DIR = '/tmp/hf-font-cache';
+
 export interface RenderSubprocessEnvOptions {
   ephemeralHomeDir: string;
   ephemeralTmpDir: string;
@@ -103,7 +105,7 @@ export function buildRenderSubprocessEnv(options: RenderSubprocessEnvOptions): R
   const sourceEnv = options.sourceEnv ?? process.env;
   const captureFixUrl =
     options.captureFixUrl ?? new URL('../../shared/hyperframes-capture-fix.mjs', import.meta.url).href;
-  const fontCacheDir = nonEmpty(options.fontCacheDir) ?? path.join(options.ephemeralHomeDir, '.cache', 'fonts');
+  const fontCacheDir = nonEmpty(options.fontCacheDir) ?? RENDER_FONT_CACHE_DIR;
   const cacheDir = path.join(options.ephemeralHomeDir, '.cache');
   const configDir = path.join(options.ephemeralHomeDir, '.config');
 

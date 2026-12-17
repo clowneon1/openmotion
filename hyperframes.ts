@@ -42,6 +42,10 @@ export function runtimeEnv(): NodeJS.ProcessEnv {
 
 export type CommandResult = { code: number; stdout: string; stderr: string };
 
+export class ScratchLimitError extends Error {
+  constructor() { super('Export exceeded its temporary scratch space budget'); }
+}
+
 export interface IsolatedExecuteOptions {
   readonly env: Record<string, string>;
   readonly timeoutMs?: number;
@@ -91,6 +95,11 @@ export function executeIsolated(
     const killer = setTimeout(() => terminate(child, 'SIGKILL'), timeout + 5000);
     let cancellationKiller: ReturnType<typeof setTimeout> | undefined;
     const cancel = () => {
+      // Only a disk emergency skips the normal five-second graceful shutdown.
+      if (signal?.reason instanceof ScratchLimitError) {
+        terminate(child, 'SIGKILL');
+        return;
+      }
       terminate(child);
       cancellationKiller = setTimeout(() => terminate(child, 'SIGKILL'), 5000);
     };

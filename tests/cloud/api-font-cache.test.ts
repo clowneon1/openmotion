@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { cp, mkdtemp, readdir, rm, symlink } from 'node:fs/promises';
+import { appendFile, cp, mkdtemp, readdir, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -41,4 +41,92 @@ test('API image embeds and reuses Google subsets without writing CSS or WOFF2 to
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('image patch fails closed when the upstream source changes', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'om-font-drift-'));
+  try {
+    await cp('node_modules/@hyperframes/core', root, { recursive: true });
+    await appendFile(path.join(root, 'dist/fonts/deterministicFonts.js'), '\n// changed upstream\n');
+    assert.throws(() => execFileSync(process.execPath, ['scripts/patch-api-font-cache.mjs', root], {
+      stdio: 'pipe',
+    }), /Review the API font cache patch/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('patched embedder reuses Redis CSS and keeps hot subsets across a sequential scan', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'om-font-scan-'));
+  const core = path.join(root, 'core');
+  try {
+    await cp('node_modules/@hyperframes/core', core, { recursive: true });
+    await symlink(path.resolve('node_modules'), path.join(root, 'node_modules'), 'dir');
+    execFileSync(process.execPath, ['scripts/patch-api-font-cache.mjs', core]);
+    const { injectDeterministicFontFaces } = await import(pathToFileURL(path.join(core, 'dist/fonts/deterministicFonts.js')).href);
+    const { createCachedFontFetch } = await import('../../src/studio/engine/preview-bundler.ts');
+    const styles = new Map<string, string>();
+    let cssHits = 0;
+    let downloads = 0;
+    const fetchImpl = createCachedFontFetch({
+      async getFontCss(key) { if (styles.has(key)) cssHits++; return styles.get(key) ?? null; },
+      async setFontCss(key, value) { styles.set(key, value); return true; },
+    }, async input => {
+      const url = new URL(String(input));
+      if (url.hostname === 'fonts.googleapis.com') {
+        const family = url.searchParams.get('family')!.split(':')[0];
+        const faces = family === 'First Family' ? 1 : 4200;
+        return new Response(Array.from({ length: faces }, (_, i) =>
+          `@font-face{font-family:'${family}';font-style:normal;font-weight:400;src:url(https://fonts.gstatic.com/${faces}-${i}.woff2) format('woff2');}`,
+        ).join(''));
+      }
+      downloads++;
+      return new Response(Buffer.from('font sample'));
+    });
+    const render = async (family: string) => {
+      const html = await injectDeterministicFontFaces(
+        `<html><head><style>body{font-family:"${family}"}</style></head><body>Hello</body></html>`,
+        { fetchImpl, allowSystemFontCapture: false, logger: { info() {}, warn() {} } });
+      assert.ok(html.includes(Buffer.from('font sample').toString('base64')));
+    };
+    await render('First Family');
+    await render('First Family');
+    assert.equal(cssHits, 1);
+    assert.equal(downloads, 1);
+    await render('Scanning Family');
+    assert.equal(downloads, 4201);
+    await render('First Family');
+    assert.equal(downloads, 4201);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('font cache enforces byte and count limits, refreshes hits and bypasses oversized entries', async () => {
+  const { createFontCache } = await import('../../src/infra/preview-font-cache.mjs');
+  const cache = createFontCache(8, 4);
+  for (const key of ['a', 'b', 'c', 'd']) cache.set(key, Buffer.alloc(2));
+  assert.equal(cache.get('a')?.length, 2);
+  cache.set('e', Buffer.alloc(2));
+  assert.equal(cache.get('b'), undefined);
+  cache.set('huge', Buffer.alloc(9));
+  assert.equal(cache.get('huge'), undefined);
+  assert.equal(cache.get('a')?.length, 2);
+  cache.set('f', Buffer.alloc(5));
+  assert.equal(cache.get('c'), undefined);
+  assert.equal(cache.get('e'), undefined);
+  assert.equal(cache.get('f')?.length, 5);
+  const tiny = createFontCache(100, 2);
+  for (const key of ['a', 'b', 'c']) tiny.set(key, Buffer.alloc(1));
+  assert.equal(tiny.get('a'), undefined);
+});
+
+test('a cold sequential batch larger than the budget retains its own prefix', async () => {
+  const { createFontCache } = await import('../../src/infra/preview-font-cache.mjs');
+  const cache = createFontCache(8, 4);
+  const batch = Symbol();
+  for (const key of ['a', 'b', 'c', 'd', 'e', 'f']) cache.set(key, Buffer.alloc(2), batch);
+  assert.equal(cache.get('e'), undefined);
+  assert.equal(cache.get('f'), undefined);
+  for (const key of ['a', 'b', 'c', 'd']) assert.equal(cache.get(key)?.length, 2);
 });
