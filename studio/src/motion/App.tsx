@@ -16,6 +16,7 @@ import { connectWorkspaceRouter, createAppRouter } from "./router/createAppRoute
 import { MotionNotFoundPage } from "./navigation/MotionNotFoundPage";
 import { connectHostRuntime, motionBasePath, type PreviewHost } from "./hostRuntime";
 import { bindMountedPreviewRoot } from "../player/previewReloading";
+import type { SessionConfirmationHost } from "./runtime/diagnosticRequests";
 import { connectMotionSession } from "./sessionSdk";
 import { readIconTokens } from "../styles/iconTokens";
 import { bindMountedStudioTheme, StudioThemeRoot } from "../utils/studioTheme";
@@ -69,7 +70,7 @@ type StandaloneMountOptions = {
 
 export function mount(
   el: HTMLElement,
-  ctx: MountContext & PreviewHost,
+  ctx: MountContext & PreviewHost & SessionConfirmationHost,
   standalone?: StandaloneMountOptions,
 ): MountHandle & { ready: Promise<void> } {
   const basePath = motionBasePath(ctx.env, ctx.basePath);
@@ -103,6 +104,7 @@ export function mount(
       true,
     );
     disconnectSession = session;
+    session.watchConfirmation?.(ctx);
     disconnectRuntime = connectHostRuntime(ctx.env, !standalone, basePath, ctx);
     const locale = standalone
       ? undefined
