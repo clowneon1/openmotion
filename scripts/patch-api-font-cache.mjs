@@ -46,8 +46,12 @@ export function _clearGoogleFontCssCacheForTests() { googleFontCssCache.clear();
 replaceSection('    const cached = shared ? null', '    attempt.cssCache', '');
 source = source.replace('const fetchOptions = {', 'const fetchOptions = { fontBatch: Symbol(),')
   .replace('writeCachedGoogleFontCss(url, result.body, result.response.status);', '')
-  .replace('shared.catch(() => googleFontCssCache.delete(key));',
-    'shared.then(() => googleFontCssCache.delete(key), () => googleFontCssCache.delete(key));')
+  // A transient response can release its key before the outer promise settles.
+  .replace('                googleFontCssCache.delete(key);', '                clearIfCurrent();')
+  .replace('shared.catch(() => googleFontCssCache.delete(key));', `function clearIfCurrent() {
+            if (googleFontCssCache.get(key) === shared) googleFontCssCache.delete(key);
+        }
+        shared.then(clearIfCurrent, clearIfCurrent);`)
   .replace(' (cached to ${fontCacheDir(slug)})', '');
 await copyFile(new URL('../src/infra/preview-font-cache.mjs', import.meta.url),
   path.join(path.dirname(file), 'preview-font-cache.mjs'));

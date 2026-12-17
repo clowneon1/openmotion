@@ -11,7 +11,7 @@ const run = promisify(execFile);
 // Count allocated blocks, including hidden files. Never follow symlinks or cross mounts.
 // The runtime images include coreutils. A file may disappear while du is walking a job.
 export async function allocatedBytes(root: string): Promise<number> {
-  const { stdout } = await run('du', ['-skx', '--', root], { timeout: 10_000, env: { LC_ALL: 'C' } })
+  const { stdout } = await run('du', ['-skx', '--', root], { timeout: 10_000, env: { ...process.env, LC_ALL: 'C' } })
     .catch(error => {
       if (error.code === 1 && error.stderr && error.stderr.trim().split('\n')
         .every((line: string) => line.endsWith('No such file or directory'))) return { stdout: String(error.stdout || '0\t') };

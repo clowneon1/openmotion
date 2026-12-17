@@ -3,7 +3,8 @@ import { execFileSync } from 'node:child_process';
 import { appendFile, cp, mkdtemp, readdir, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 test('API image embeds and reuses Google subsets without writing CSS or WOFF2 to the pod volume', async () => {
@@ -129,4 +130,80 @@ test('a cold sequential batch larger than the budget retains its own prefix', as
   assert.equal(cache.get('e'), undefined);
   assert.equal(cache.get('f'), undefined);
   for (const key of ['a', 'b', 'c', 'd']) assert.equal(cache.get(key)?.length, 2);
+});
+
+async function patchedFonts(t: TestContext) {
+  const root = await mkdtemp(path.join(tmpdir(), 'om-font-css-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const core = path.join(root, 'core');
+  await cp('node_modules/@hyperframes/core', core, { recursive: true });
+  await symlink(path.resolve('node_modules'), path.join(root, 'node_modules'), 'dir');
+  execFileSync(process.execPath, ['scripts/patch-api-font-cache.mjs', core]);
+  const fonts = await import(pathToFileURL(path.join(core, 'dist/fonts/deterministicFonts.js')).href);
+  const css = "@font-face{font-family:'Test Family';font-style:normal;font-weight:400;src:url(https://fonts.gstatic.com/example.woff2) format('woff2');}";
+  const requests: Array<PromiseWithResolvers<Response>> = [];
+  const render = (): Promise<string> => fonts.injectDeterministicFontFaces(
+    '<html><head><style>body{font-family:"Test Family"}</style></head><body>Hello</body></html>', {
+      allowSystemFontCapture: false, logger: { info() {}, warn() {} },
+      fetchImpl: async (url: string) => {
+        if (!url.startsWith('https://fonts.googleapis.com/')) return new Response('font sample');
+        const request = Promise.withResolvers<Response>();
+        requests.push(request);
+        return request.promise;
+      },
+    });
+  return { render, requests, css, clear: fonts._clearGoogleFontCssCacheForTests };
+}
+
+test('concurrent font injections share CSS only until the request settles', async t => {
+  const { render, requests, css } = await patchedFonts(t);
+  const pair = [render(), render()];
+  await setImmediate();
+  assert.equal(requests.length, 1);
+  requests[0].resolve(new Response(css));
+  for (const html of await Promise.all(pair)) assert.match(html, /data:font\/woff2/);
+
+  const next = render();
+  await setImmediate();
+  assert.equal(requests.length, 2);
+  requests[1].resolve(new Response(css));
+  assert.match(await next, /data:font\/woff2/);
+});
+
+for (const outcome of ['success', 'rejection', 'transient status']) {
+  test(`late CSS ${outcome} cannot delete a newer request with the same key`, async t => {
+    const { render, requests, css, clear } = await patchedFonts(t);
+    const old = render();
+    await setImmediate();
+    // Force replacement while the first fetch is still pending.
+    clear();
+    const replacement = render();
+    await setImmediate();
+    assert.equal(requests.length, 2);
+    if (outcome === 'rejection') requests[0].reject(new Error('network failure'));
+    else requests[0].resolve(new Response(css, { status: outcome === 'success' ? 200 : 503 }));
+    await old;
+
+    const joiner = render();
+    await setImmediate();
+    assert.equal(requests.length, 2);
+    requests[1].resolve(new Response(css));
+    for (const html of await Promise.all([replacement, joiner])) assert.match(html, /data:font\/woff2/);
+  });
+}
+
+test('a full protected segment demotes its oldest hit to probation before eviction', async () => {
+  const { createFontCache } = await import('../../src/infra/preview-font-cache.mjs');
+  for (const [bytes, entries] of [[8, 100], [100, 4]]) {
+    const cache = createFontCache(bytes, entries);
+    for (const key of ['a', 'b', 'c', 'd']) {
+      cache.set(key, Buffer.alloc(2));
+      assert.ok(cache.get(key));
+    }
+    // Promoting d demoted a without dropping it. Reusing a now demotes b.
+    assert.ok(cache.get('a'));
+    cache.set('e', Buffer.alloc(2));
+    assert.equal(cache.get('b'), undefined);
+    for (const key of ['a', 'c', 'd', 'e']) assert.ok(cache.get(key));
+  }
 });

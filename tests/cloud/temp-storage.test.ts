@@ -134,3 +134,50 @@ test('usage logs coalesce small changes and refresh every five minutes', async (
   report(0, 345_000);
   assert.deepEqual(logs, [0, 4 * mib, 4 * mib, 0]);
 });
+
+test('du honors the configured PATH and forces the C locale', { skip: process.platform !== 'linux' }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'om-du-path-'));
+  const previous = process.env.PATH;
+  try {
+    await writeFile(path.join(root, 'du'), '#!/bin/sh\n[ "$LC_ALL" = C ] || exit 2\nprintf "137\\t.\\n"\n', { mode: 0o700 });
+    process.env.PATH = root;
+    assert.equal(await allocatedBytes(root), 137 * 1024);
+  } finally {
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('metrics return 503 without a valid sample and after the 45 second freshness window', {
+  skip: process.platform !== 'linux', timeout: 5000,
+}, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const root = await mkdtemp(path.join(tmpdir(), 'om-usage-freshness-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  // A symlink loop in an intermediate component makes the initial du fail.
+  await symlink('loop', path.join(root, 'loop'));
+  for (const valid of [false, true]) {
+    const sampled = Promise.withResolvers<void>();
+    const logger = createLogger({ sink: (_, line) => {
+      if (line.includes(valid ? 'openmotion_tmp_used_bytes' : 'Temporary storage measurement failed')) sampled.resolve();
+    } });
+    const metrics = startTempMetrics(logger, 0, valid ? root : path.join(root, 'loop', 'child'));
+    try {
+      await Promise.all([once(metrics.server!, 'listening'), sampled.promise]);
+      const address = metrics.server!.address();
+      assert.ok(address && typeof address === 'object');
+      const url = 'http://127.0.0.1:' + address.port + '/metrics';
+      if (valid) {
+        t.mock.timers.tick(45_000);
+        assert.equal((await fetch(url)).status, 200);
+        t.mock.timers.tick(1);
+      }
+      const response = await fetch(url);
+      assert.equal(response.status, 503);
+      assert.equal(await response.text(), '');
+    } finally {
+      await metrics.close();
+    }
+  }
+});
