@@ -4,7 +4,13 @@ import { hostOk } from "@opendesignai/contracts";
 import { createFakeHost } from "@opendesignai/contracts/testing";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { connectServiceBase } from "../../../shared/motion-service-url";
-import { serviceFetch, serviceReadsPaused } from "./runtime/diagnosticRequests";
+import { mount } from "./App";
+import {
+  serviceFetch,
+  serviceReadsPaused,
+  subscribeServiceResume,
+  retryServiceRead,
+} from "./runtime/diagnosticRequests";
 import { studioApiFetch } from "../utils/studioApiFetch";
 import { gatewayRequest } from "./gatewayClient";
 import { motionApi } from "./useWorkspace";
@@ -223,3 +229,154 @@ it("keeps a newer pause when an earlier response or account's report arrives lat
   await late;
   expect(serviceReadsPaused()).toBe(true);
 });
+
+function mountForConfirmation(withHook = true) {
+  // Exercise the real mount and runtime request without starting the React tree.
+  const storage = Promise.withResolvers<ReturnType<typeof hostOk<{ value: null }>>>();
+  const pausedAtReport: boolean[] = [];
+  const report = vi.fn((_failure: unknown) => {
+    pausedAtReport.push(serviceReadsPaused());
+    return hostOk({ handled: true });
+  });
+  const host = createFakeHost({
+    product: "motion",
+    state: { account: { state: "signed-in", user: { id: "same" } } },
+    handlers: {
+      "storage@1": { get: () => storage.promise },
+      "session@1": { reportAuthFailure: report },
+    },
+  });
+  const stop = vi.fn();
+  const onSessionConfirmed = vi.fn((_listener: () => void) => stop);
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ previewOrigin: null }));
+  vi.stubGlobal("fetch", fetcher);
+  const ctx = host.context();
+  const env = { ...ctx.env, serviceBase: "/motion/_svc", features: { diskless: true } };
+  const handle = mount(document.createElement("div"), {
+    ...ctx,
+    env,
+    ...(withHook && { onSessionConfirmed }),
+  });
+  const resumed = vi.fn();
+  const unsubscribe = subscribeServiceResume(resumed);
+  return {
+    report,
+    pausedAtReport,
+    resumed,
+    stop,
+    host,
+    fetcher,
+    onSessionConfirmed,
+    listener() {
+      expect(onSessionConfirmed).toHaveBeenCalled();
+      return onSessionConfirmed.mock.calls.at(-1)![0];
+    },
+    async respond(status = 503, state = "unavailable", method = "GET") {
+      fetcher.mockResolvedValueOnce(Response.json({ state }, { status }));
+      await serviceFetch(buildProjectApiPath("p"), { method });
+    },
+    async unmount() {
+      unsubscribe?.();
+      await handle.unmount();
+      storage.resolve(hostOk({ value: null }));
+      await handle.ready;
+      vi.unstubAllGlobals();
+    },
+  };
+}
+
+it("keeps the legacy success fallback when the mount has no confirmation hook", async ({
+  onTestFinished,
+}) => {
+  const app = mountForConfirmation(false);
+  onTestFinished(app.unmount);
+  await app.respond();
+  expect(serviceReadsPaused()).toBe(true);
+  await app.respond(200, "ok");
+  expect(serviceReadsPaused()).toBe(false);
+  expect(app.resumed).toHaveBeenCalledOnce();
+});
+
+it("registers before the first request, reports a 503 immediately and never replays the write", async ({
+  onTestFinished,
+}) => {
+  const app = mountForConfirmation();
+  onTestFinished(app.unmount);
+  expect(app.onSessionConfirmed).toHaveBeenCalledBefore(app.fetcher);
+  await app.respond(503, "unavailable", "POST");
+  expect(app.pausedAtReport).toEqual([true]);
+  expect(app.report.mock.calls[0]?.[0]).toMatchObject({ status: 503, code: "unavailable" });
+  expect(serviceReadsPaused()).toBe(true);
+  await app.respond(200, "ok");
+  const retry = vi.fn();
+  await retryServiceRead(retry);
+  expect(retry).not.toHaveBeenCalled();
+  expect(serviceReadsPaused()).toBe(true);
+  const confirm = app.listener();
+  confirm();
+  confirm();
+  expect(serviceReadsPaused()).toBe(false);
+  expect(app.resumed).toHaveBeenCalledOnce();
+  expect(app.fetcher).toHaveBeenCalledTimes(3);
+  await app.unmount();
+  expect(app.stop).toHaveBeenCalledOnce();
+});
+
+it("ignores confirmation for a superseded unavailable report", async ({ onTestFinished }) => {
+  const app = mountForConfirmation();
+  onTestFinished(app.unmount);
+  await app.respond();
+  const old = app.listener();
+  vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6000);
+  await app.respond();
+  expect(app.report).toHaveBeenCalledTimes(2);
+  old();
+  expect(serviceReadsPaused()).toBe(true);
+  app.listener()();
+  expect(app.resumed).toHaveBeenCalledOnce();
+});
+
+it("rejects a stale confirmation after another pause, account change or remount", async ({
+  onTestFinished,
+}) => {
+  const first = mountForConfirmation();
+  onTestFinished(first.unmount);
+  await first.respond();
+  const old = first.listener();
+  old();
+  await first.respond();
+  old();
+  expect(serviceReadsPaused()).toBe(true);
+  const previousAccount = first.listener();
+  first.host.emit("session@1", "accountChanged", { state: "signed-in", user: { id: "next" } });
+  await first.respond();
+  previousAccount();
+  expect(serviceReadsPaused()).toBe(true);
+  const previousMount = first.listener();
+  await first.unmount();
+  const next = mountForConfirmation();
+  onTestFinished(next.unmount);
+  await next.respond();
+  previousMount();
+  expect(serviceReadsPaused()).toBe(true);
+  next.listener()();
+  expect(serviceReadsPaused()).toBe(false);
+});
+
+it.for(["signed-out", "expired", "account_mismatch", "workspace_mismatch"])(
+  "keeps %s blocked across a late confirmation and another 503",
+  async (state, { onTestFinished }) => {
+    const app = mountForConfirmation();
+    onTestFinished(app.unmount);
+    await app.respond();
+    const confirm = app.listener();
+    if (state === "signed-out") app.host.emit("session@1", "accountChanged", { state });
+    else await app.respond(state === "expired" ? 401 : 403, state);
+    confirm();
+    expect(serviceReadsPaused()).toBe(true);
+    await app.respond();
+    app.listener()();
+    expect(serviceReadsPaused()).toBe(true);
+    expect(app.resumed).not.toHaveBeenCalled();
+  },
+);

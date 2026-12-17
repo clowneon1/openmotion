@@ -115,6 +115,7 @@ export function connectMotionSession(
     },
     {
       connect,
+      watchConfirmation: disconnectService?.watchConfirmation,
       async verifyAnonymous() {
         await binding.load();
         return binding.snapshot().account?.state === "signed-out";
