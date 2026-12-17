@@ -25,14 +25,23 @@ each limit. Recheck the patch when upgrading Hyperframes. If enabling the
 optional Prism game catalog, set `PRISM_GAME_CACHE_DIR` to a dedicated volume
 with room for its 2.5 GiB retention budget and concurrent staging.
 
-Legacy Linux exports share a 9.25 GiB budget (`RENDER_SCRATCH_LIMIT_BYTES`).
-The worker subtracts the shared `/tmp/hf-font-cache` usage, then divides the
-remainder by render concurrency. It checks selected input sizes before each
-hydration batch and samples both directories during hydration and rendering,
-waiting two seconds between scans. Exceeding the budget terminates the export
-process group immediately and fails the job with `EXPORT_SCRATCH_LIMIT`.
-Keep volume headroom for bursts, scan time and other files. A conservative
-budget can reject a job that would have fit in the remaining volume space.
+Legacy Linux exports **observe scratch usage by default**. The worker subtracts
+shared `/tmp/hf-font-cache` usage from `RENDER_SCRATCH_LIMIT_BYTES` (9.25 GiB by
+default) and divides the remainder by render concurrency. It checks cumulative
+selected input bytes before each hydration batch and samples allocated bytes
+during hydration and rendering, waiting two seconds between scans. The first
+overrun per job logs a warning with the job ID, phase, bytes and threshold and
+increments `openmotion_render_scratch_would_exceed_total` on the render worker.
+The job continues normally. Observation alone cannot prevent a volume eviction.
+
+`RENDER_SCRATCH_ENFORCE` defaults to `false`, including for blank values.
+Setting the byte threshold alone leaves observation enabled. **Enabling
+enforcement requires separate approval** because a job may fit in the volume
+despite crossing the threshold. With `RENDER_SCRATCH_ENFORCE=true`, the worker
+rejects an over-budget hydration batch or immediately kills the running export
+process group and fails the job with `EXPORT_SCRATCH_LIMIT`. Allow headroom for
+bursts, scan time and other files.
+
 Kubernetes media workers remove abandoned job directories before consuming jobs.
 
 API and workers sample `openmotion_tmp_used_bytes` every 15 seconds. They log

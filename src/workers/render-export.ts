@@ -38,7 +38,7 @@ import { asUpdate } from '../db/helpers.ts';
 import { jobs } from '../db/schema/jobs.ts';
 import { projectFiles, projectVersionFiles } from '../db/schema/project-files.ts';
 import { workRounds } from '../db/schema/projects.ts';
-import { allocatedBytes, removeWorkDir, sampleStorage } from '../infra/temp-storage.ts';
+import { allocatedBytes, recordRenderScratchWouldExceed, removeWorkDir, sampleStorage } from '../infra/temp-storage.ts';
 import type { Logger } from '../infra/logger.ts';
 import { cancelChannel, jobChannel, projectChannel, type RedisEventBus } from '../infra/redis.ts';
 import {
@@ -204,6 +204,7 @@ export function selectReferencedMediaCandidates(
 
 export interface RenderExportDeps {
   readonly scratchLimitBytes?: number;
+  readonly scratchEnforce?: boolean;
   readonly executionAdapter?: RenderExecutionAdapter;
   readonly executionSignal?: AbortSignal;
   readonly assertLease?: () => Promise<void>;
@@ -388,6 +389,8 @@ export async function hydrateSnapshotFilesToDir(params: {
   isolated?: boolean;
   signal?: AbortSignal;
   scratchLimitBytes?: number;
+  scratchEnforce?: boolean;
+  onScratchWouldExceed?: (bytes: number, limit: number) => void;
 }): Promise<HydratedWorkspaceResult> {
   if (params.isolated && (params.files.length > 4096 ||
       params.files.reduce((total, file) => total + file.sizeBytes, 0) > MAX_RENDER_INPUT_BYTES)) {
@@ -414,7 +417,10 @@ export async function hydrateSnapshotFilesToDir(params: {
   const hydrateBatch = async (batch: readonly HydratedSnapshotFile[]): Promise<void> => {
     if (batch.length === 0) return;
     selectedBytes += batch.reduce((sum, file) => sum + file.sizeBytes, 0);
-    if (params.scratchLimitBytes !== undefined && selectedBytes > params.scratchLimitBytes) throw new ScratchLimitError();
+    if (params.scratchLimitBytes !== undefined && selectedBytes > params.scratchLimitBytes) {
+      if (params.scratchEnforce) throw new ScratchLimitError();
+      params.onScratchWouldExceed?.(selectedBytes, params.scratchLimitBytes);
+    }
     let cursor = 0;
     const workerCount = Math.min(HYDRATION_CONCURRENCY, Math.max(1, batch.length));
 
@@ -456,7 +462,7 @@ export async function hydrateSnapshotFilesToDir(params: {
             transform(chunk: Buffer, _encoding, callback) {
               const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
               transferred += buf.length;
-              if ((params.isolated || params.scratchLimitBytes !== undefined) && transferred > file.sizeBytes) {
+              if ((params.isolated || params.scratchEnforce) && transferred > file.sizeBytes) {
                 callback(new Error('Hydrated blob exceeds declared size'));
                 return;
               }
@@ -921,6 +927,14 @@ export async function processExportRenderJob(
       mkdir(outputDir, { recursive: true, mode: 0o700 }),
     ]);
 
+    // Both preflight batches and every runtime sample share the same job-local latch.
+    let observed = false;
+    const observeOverrun = (bytes: number, scratchLimit: number, phase: 'hydration' | 'runtime') => {
+      if (observed) return;
+      observed = true;
+      recordRenderScratchWouldExceed();
+      deps.logger.warn('Export would exceed scratch budget', { jobId, phase, bytes, scratchLimit });
+    };
     let scratchLimit: number | undefined;
     if (!isolated && process.platform === 'linux') {
       const initialShared = await allocatedBytes(fontCacheDir).catch(() => {
@@ -931,7 +945,8 @@ export async function processExportRenderJob(
       stopGuard = sampleStorage(renderRootDir, 2000, deps.logger, (bytes, sharedBytes) => {
         const limit = budget(sharedBytes);
         if (bytes > limit && !abortController.signal.aborted) {
-          deps.logger.warn('Export exceeded scratch budget', { bytes, sharedBytes, scratchLimit: limit });
+          if (!deps.scratchEnforce) return observeOverrun(bytes, limit, 'runtime');
+          deps.logger.warn('Export exceeded scratch budget', { jobId, bytes, sharedBytes, scratchLimit: limit });
           abortController.abort(new ScratchLimitError());
         }
       }, fontCacheDir);
@@ -976,6 +991,8 @@ export async function processExportRenderJob(
       isolated: Boolean(isolated),
       signal: isolatedSignal ?? abortController.signal,
       scratchLimitBytes: scratchLimit,
+      scratchEnforce: deps.scratchEnforce,
+      onScratchWouldExceed: (bytes, limit) => observeOverrun(bytes, limit, 'hydration'),
     });
 
     abortController.signal.throwIfAborted();

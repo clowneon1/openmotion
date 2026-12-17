@@ -125,6 +125,7 @@ const rawConfigSchema = z.object({
   PREVIEW_TOKEN_TTL_SEC: z.coerce.number().int().positive().default(900),
   TMP_METRICS_PORT: optionalPositiveInteger(65535),
   RENDER_SCRATCH_LIMIT_BYTES: optionalPositiveInteger(),
+  RENDER_SCRATCH_ENFORCE: booleanEnv.default(false),
   PORT: z.coerce.number().int().min(1).max(65535).default(4173),
   BIND_HOST: z.string().min(1).default('0.0.0.0'),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),

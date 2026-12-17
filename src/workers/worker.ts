@@ -393,6 +393,7 @@ export async function startRenderWorker(deps: RenderWorkerDeps): Promise<{
             cloudTracking,
             concurrency,
             scratchLimitBytes: config.RENDER_SCRATCH_LIMIT_BYTES,
+            scratchEnforce: config.RENDER_SCRATCH_ENFORCE,
             captureWorkers: config.RENDER_CAPTURE_WORKERS,
             bakeState,
             shouldYieldCatalogBake,
@@ -538,7 +539,7 @@ export async function startWorkerRuntime(options: StartWorkerRuntimeOptions): Pr
 
   let workers: Worker[] = [];
   try {
-    shutdown.register('temp-metrics', startTempMetrics(logger, config.TMP_METRICS_PORT).close);
+    shutdown.register('temp-metrics', startTempMetrics(logger, config.TMP_METRICS_PORT, os.tmpdir(), role).close);
     if (role === 'media') {
       if (process.env.KUBERNETES_SERVICE_HOST) await sweepMediaTempDirs(os.tmpdir(), logger);
       const gateway = options.modelGateway ?? createFallbackWorkerModelGateway(config);

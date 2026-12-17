@@ -92,7 +92,16 @@ export function createUsageReporter(logger: Logger) {
   };
 }
 
-export function startTempMetrics(logger: Logger, port?: number, root = tmpdir()) {
+// One process-wide counter. Job IDs belong in logs, never in metric labels.
+let renderScratchWouldExceed = 0;
+
+export function recordRenderScratchWouldExceed() {
+  renderScratchWouldExceed++;
+}
+
+export function startTempMetrics(
+  logger: Logger, port?: number, root = tmpdir(), role: 'api' | 'media' | 'render' = 'api',
+) {
   let last = 0;
   let usage = 0;
   const report = createUsageReporter(logger);
@@ -106,7 +115,12 @@ export function startTempMetrics(logger: Logger, port?: number, root = tmpdir())
     if (request.method !== 'GET' || request.url !== '/metrics') return response.writeHead(404).end();
     if (Date.now() - last > 45_000) return response.writeHead(503).end();
     response.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' });
-    response.end('# TYPE openmotion_tmp_used_bytes gauge\nopenmotion_tmp_used_bytes ' + usage + '\n');
+    response.write('# TYPE openmotion_tmp_used_bytes gauge\nopenmotion_tmp_used_bytes ' + usage + '\n');
+    if (role === 'render') {
+      response.write('# TYPE openmotion_render_scratch_would_exceed_total counter\n' +
+        'openmotion_render_scratch_would_exceed_total ' + renderScratchWouldExceed + '\n');
+    }
+    response.end();
   });
   server?.on('error', () => logger.warn('Temporary storage metrics listener unavailable'));
   const ready = server && new Promise<void>(resolve => {

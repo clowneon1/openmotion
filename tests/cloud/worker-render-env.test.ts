@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -17,6 +18,7 @@ import type { RenderWorkerHealth } from '../../src/contracts/events.ts';
 import type { StoragePort } from '../../src/contracts/storage.ts';
 import type { Database } from '../../src/db/client.ts';
 import { jobs } from '../../src/db/schema/jobs.ts';
+import { startTempMetrics } from '../../src/infra/temp-storage.ts';
 import { createLogger } from '../../src/infra/logger.ts';
 import { cancelChannel, jobChannel } from '../../src/infra/redis.ts';
 import { ShutdownCoordinator } from '../../src/infra/shutdown.ts';
@@ -795,7 +797,90 @@ describe('worker-render: End-to-End Export Lifecycle, Failure & Cancel /tmp Clea
     }
   });
 
-  it('fails an over-budget export without recording a user cancellation or leaving scratch files', { skip: process.platform !== 'linux' }, async () => {
+  for (const phase of ['hydration', 'runtime'] as const) {
+    it(`observes a ${phase} scratch overrun once and completes the export`, {
+      skip: process.platform !== 'linux', timeout: 15_000,
+    }, async () => {
+      const tmpBaseDir = await mkdtemp(path.join(os.tmpdir(), 'om-test-observe-'));
+      const warnings: Record<string, unknown>[] = [];
+      const sampled = Promise.withResolvers<void>();
+      const warned = Promise.withResolvers<void>();
+      const logger = createLogger({ sink(level, line) {
+        const record = JSON.parse(line);
+        if (level === 'warn' && record.msg === 'Export would exceed scratch budget') {
+          warnings.push(record);
+          warned.resolve();
+        }
+        if (record.openmotion_tmp_used_bytes !== undefined) sampled.resolve();
+      } });
+      const metrics = startTempMetrics(logger, 0, tmpBaseDir, 'render');
+      try {
+        await Promise.all([once(metrics.server!, 'listening'), sampled.promise]);
+        const address = metrics.server!.address();
+        assert.ok(address && typeof address === 'object');
+        const counter = async () => {
+          const response = await fetch('http://127.0.0.1:' + address.port + '/metrics');
+          const body = await response.text();
+          const match = /^# TYPE openmotion_render_scratch_would_exceed_total counter\nopenmotion_render_scratch_would_exceed_total (\d+)$/m.exec(body);
+          return match ? Number(match[1]) : undefined;
+        };
+        const before = await counter();
+        const limit = 256 * 1024;
+        const html = '<html><body>' + 'a'.repeat(phase === 'hydration' ? limit : 1) + '</body></html>';
+        const storage = new MemoryStorage();
+        await storage.putObject(workspaceBlobKey(WID_A, sha256(html)), html, 'text/html');
+        const updates: Array<Record<string, unknown>> = [];
+        const jobId = phase === 'hydration' ? JID_OK : JID_FAIL;
+        const output = Buffer.concat([Buffer.from([0, 0, 0, 20]), Buffer.from('ftypisom'), Buffer.alloc(64, 7)]);
+        const result = await processExportRenderJob({
+          db: createFakeRenderDb([
+            { path: 'index.html', blobScope: 'workspace', sha256: sha256(html), sizeBytes: html.length, mimeType: 'text/html' },
+          ], values => { updates.push(values); return [{ id: jobId }]; }),
+          storage, eventBus: new MemoryEventBus(), logger, workerId: 'test', tmpBaseDir,
+          scratchLimitBytes: limit, scratchEnforce: phase === 'runtime' ? false : undefined,
+          runRenderCommand: async (_rt, project, args, { signal }) => {
+            if (phase === 'hydration') assert.equal(warnings.length, 1);
+            await writeFile(path.join(project, 'frames'), Buffer.alloc(2 * limit, 1));
+            if (phase === 'runtime') {
+              // The warning should arrive without cancelling the command.
+              signal?.addEventListener('abort', () => warned.reject(signal.reason), { once: true });
+              await warned.promise;
+            } else {
+              // Leave the same overrun in place for another scan after preflight.
+              await new Promise(resolve => setTimeout(resolve, 2600));
+            }
+            assert.equal(signal?.aborted, false);
+            await writeFile(args[args.indexOf('--output') + 1], output);
+            return { code: 0, stdout: '', stderr: '' };
+          },
+          extractExpectationFn: async () => ({ width: 320, height: 180, fps: 30, duration: 1, audio: 'optional' }),
+          verifyExportFn: async (file, expected) => ({
+            scope: 'technical', status: 'passed', file, sha256: sha256(output), expected, checks: [], remainingChecks: [],
+          }),
+        }, {
+          jobId, workspaceId: WID_A, projectId: PID_A, versionId: VID_A,
+          revision: REV_1, outputName: 'observe.mp4', format: 'mp4', phase1: true,
+        });
+        assert.equal(result.state, 'completed');
+        assert.deepEqual(await storage.getObjectBuffer(exportKey(WID_A, jobId, 'observe.mp4')), output);
+        assert.ok(!updates.some(u => u.state === 'failed' || u.state === 'cancelled' || u.errorCode));
+        assert.equal(warnings.length, 1);
+        assert.equal(warnings[0].jobId, jobId);
+        assert.equal(warnings[0].phase, phase);
+        assert.equal(warnings[0].scratchLimit, limit);
+        if (phase === 'hydration') assert.equal(warnings[0].bytes, html.length);
+        else assert.ok(Number(warnings[0].bytes) >= 2 * limit);
+        assert.notEqual(before, undefined);
+        assert.equal(await counter(), before! + 1);
+        await assert.rejects(access(path.join(tmpBaseDir, 'om-render-' + jobId)));
+      } finally {
+        await metrics.close();
+        await rm(tmpBaseDir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it('enforcement fails an over-budget export without recording a user cancellation or leaving scratch files', { skip: process.platform !== 'linux' }, async () => {
     const tmpBaseDir = await mkdtemp(path.join(os.tmpdir(), 'om-test-quota-'));
     try {
       const storage = new MemoryStorage();
@@ -808,7 +893,7 @@ describe('worker-render: End-to-End Export Lifecycle, Failure & Cancel /tmp Clea
       ], values => { updates.push(values); return [{ id: JID_FAIL }]; });
       await assert.rejects(processExportRenderJob({
         db, storage, eventBus: new MemoryEventBus(), logger: SILENT_LOGGER, workerId: 'test',
-        tmpBaseDir, scratchLimitBytes: 1024 * 1024,
+        tmpBaseDir, scratchLimitBytes: 1024 * 1024, scratchEnforce: true,
         runRenderCommand: async (_root, project, _args, { signal }) => {
           await writeFile(path.join(project, 'frames'), Buffer.alloc(2 * 1024 * 1024));
           await new Promise<void>((_, reject) => {
@@ -1951,9 +2036,24 @@ describe('render scratch admission and cancellation', () => {
         storage, workspaceId: WID_A, projectDir, compositionPath: 'index.html',
         files: ['index.html', 'style.css'].map(name => ({
           path: name, blobScope: 'workspace', sha256: sha256(name), mimeType: 'text/plain', sizeBytes: 10,
-        })), scratchLimitBytes: 19,
+        })), scratchLimitBytes: 19, scratchEnforce: true,
       }), /scratch space/i);
       assert.equal(reads, 0);
+    } finally {
+      await rm(projectDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves the original storage error for a size mismatch when observing', async () => {
+    const projectDir = await mkdtemp(path.join(os.tmpdir(), 'om-test-size-'));
+    try {
+      const storage = new MemoryStorage();
+      const hash = sha256('longer');
+      await storage.putObject(workspaceBlobKey(WID_A, hash), 'longer', 'text/html');
+      await assert.rejects(hydrateSnapshotFilesToDir({
+        storage, workspaceId: WID_A, projectDir, compositionPath: 'index.html', scratchLimitBytes: 100,
+        files: [{ path: 'index.html', blobScope: 'workspace', sha256: hash, mimeType: 'text/html', sizeBytes: 2 }],
+      }), { code: 'STORAGE_ERROR', message: /size mismatch/ });
     } finally {
       await rm(projectDir, { recursive: true, force: true });
     }

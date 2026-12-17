@@ -73,6 +73,20 @@ test('optional storage settings ignore blank values but reject zero and invalid 
   assert.equal(parseConfig({ ...env, TMP_METRICS_PORT: '9991' }).TMP_METRICS_PORT, 9991);
 });
 
+test('scratch enforcement is opt-in, treats blank values as unset and rejects invalid switches', () => {
+  const env = { NODE_ENV: 'test', AUTH_MODE: 'dev', MODEL_GATEWAY_MODE: 'mock',
+    DATABASE_URL: 'postgres://localhost/openmotion', REDIS_URL: 'redis://localhost' };
+  for (const value of [undefined, '', '  ', 'false', '0', 'off', 'no']) {
+    assert.equal(parseConfig({ ...env, RENDER_SCRATCH_ENFORCE: value }).RENDER_SCRATCH_ENFORCE, false);
+  }
+  for (const value of ['true', '1', 'ON', ' yes ']) {
+    assert.equal(parseConfig({ ...env, RENDER_SCRATCH_ENFORCE: value }).RENDER_SCRATCH_ENFORCE, true);
+  }
+  for (const value of ['2', 'enabled', 'treu']) {
+    assert.throws(() => parseConfig({ ...env, RENDER_SCRATCH_ENFORCE: value }), /RENDER_SCRATCH_ENFORCE/);
+  }
+});
+
 test('no metrics listener starts by default and shutdown can always be awaited', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'om-no-port-'));
   try {
