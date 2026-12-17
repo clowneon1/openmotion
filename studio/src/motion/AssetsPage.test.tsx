@@ -357,11 +357,7 @@ it("keeps the existing combined filters and ordering when using the gallery tool
     await flush();
   };
   const latestList = () =>
-    vi
-      .mocked(assetRequest)
-      .mock.calls.map(([args]) => args)
-      .filter((args) => args.action === "list")
-      .at(-1);
+    vi.mocked(assetRequest).mock.calls.findLast(([args]) => args.action === "list")?.[0];
   await click("Images");
   await choose("Source", "Local upload");
   await choose("Sort", "Name");
@@ -373,23 +369,26 @@ it("keeps the existing combined filters and ordering when using the gallery tool
     );
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(180);
-  });
-  await flush();
-  expect(latestList()).toMatchObject({
-    modality: "image",
-    source: "upload",
-    sort: "name",
-    query: "Picture",
-    trash: false,
-  });
+  const waitForSearch = () => act(async () => vi.advanceTimersByTimeAsync(180));
+  await waitForSearch();
+  const filters = { source: "upload", sort: "name", query: "Picture" };
+  expect(latestList()).toMatchObject({ ...filters, modality: "image", trash: false });
   await click("Picture A");
   await click("All assets");
   expect(button("Images").getAttribute("aria-current")).toBe("page");
   expect(button("Source").textContent).toBe("Local upload");
   expect(button("Sort").textContent).toBe("Name");
   expect(container.querySelector<HTMLInputElement>("input[type=search]")?.value).toBe("Picture");
+  await click("Trash");
+  expect(button("Trash").getAttribute("aria-pressed")).toBe("true");
+  await waitForSearch();
+  expect(latestList()).toMatchObject({ ...filters, trash: true });
+  await click("Trash");
+  expect(button("Trash").getAttribute("aria-pressed")).toBe("false");
+  expect(button("All").getAttribute("aria-current")).toBe("page");
+  await waitForSearch();
+  expect(latestList()).toMatchObject({ ...filters, trash: false });
+  await click("Images");
   await click("Clear filters");
   expect(latestList()).toMatchObject({ modality: "image", sort: "name", query: "", trash: false });
   expect(latestList()).not.toHaveProperty("source");

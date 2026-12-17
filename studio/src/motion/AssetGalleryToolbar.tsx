@@ -25,6 +25,7 @@ function AssetGalleryToolbar({
 }) {
   const { t } = useI18n();
   const { kind, query, setQuery, source, setSource, sort, setSort } = browser;
+  const trashSelected = kind === "trash" && !games;
   const sources = [
     { value: "all", label: t("All sources") },
     { value: "generated", label: t("AI generated") },
@@ -130,11 +131,11 @@ function AssetGalleryToolbar({
         <Tooltip label={t("Trash")}>
           <IconButton
             size="lg"
-            variant={kind === "trash" && !games ? "secondary" : "ghost"}
+            variant={trashSelected ? "secondary" : "ghost"}
             aria-label={t("Trash")}
-            aria-pressed={kind === "trash" && !games}
+            aria-pressed={trashSelected}
             icon={<RemixIcon name="delete-bin-line" size={16} />}
-            onClick={() => onKindChange("trash")}
+            onClick={() => onKindChange(trashSelected ? "all" : "trash")}
           />
         </Tooltip>
       </div>
