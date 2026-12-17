@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { connectServiceBase } from "../../../../shared/motion-service-url";
 import { RenderQueueItem } from "./RenderQueueItem";
 import type { RenderJob } from "./useRenderQueue";
 
@@ -40,7 +41,7 @@ describe('export task recovery', () => {
     expect(host.querySelector('[aria-label="Open j1.gif in a new tab"]')).not.toBeNull();
     expect(download().disabled).toBe(false);
     await act(async () => download().click());
-    expect(fetch).toHaveBeenCalledWith('/api/render/native-1/view?projectId=demo', expect.objectContaining({ method: 'HEAD', cache: 'no-store' }));
+    expect(fetch).toHaveBeenCalledWith('/api/render/native-1/view?projectId=demo', expect.objectContaining({ method: 'HEAD', redirect: 'manual', cache: 'no-store' }));
     expect(click.mock.instances[0].getAttribute('href')).toBe('/api/render/native-1/download?projectId=demo');
     expect(io.begin).toHaveBeenCalledExactlyOnceWith('download_render');
     expect(usage.click).toHaveBeenCalledExactlyOnceWith('export_panel', 'download_render', 'demo', 'keyboard');
@@ -51,6 +52,47 @@ describe('export task recovery', () => {
     act(() => button('Delete?').click());
     expect(onDelete).toHaveBeenCalledOnce();
     expect(usage.click.mock.calls).toEqual([['export_panel', 'download_render', 'demo', 'keyboard'], ['export_panel', 'delete_render', 'demo', 'keyboard']]);
+  });
+
+  it('stops mounted file checks at the signed redirect and retries a failed check for the same export', async () => {
+    const disconnect = connectServiceBase('/motion/_svc');
+    try {
+      // Browsers hide the status and Location of a manual redirect.
+      const redirect = Object.defineProperty(Response.error(), 'type', { value: 'opaqueredirect' });
+      const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(null, { status: 503 })).mockResolvedValue(redirect);
+      const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+      const tab = { opener: {}, location: { href: '' }, close: vi.fn() };
+      vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+      render({ fileAvailable: true });
+      const open = host.querySelector<HTMLButtonElement>('[aria-label="Open j1.gif in a new tab"]')!;
+      await act(async () => download().click());
+      expect(click).not.toHaveBeenCalled();
+      expect(open.disabled).toBe(true);
+      await act(async () => button('Recheck file').click());
+      expect(open.disabled).toBe(false);
+      expect(download().disabled).toBe(false);
+      await act(async () => download().click());
+      await act(async () => open.click());
+      const view = '/motion/_svc/api/render/native-1/view?projectId=demo';
+      expect(fetch).toHaveBeenCalledTimes(4);
+      for (const [path, init] of fetch.mock.calls) {
+        expect(path).toBe(view);
+        expect(init).toMatchObject({ method: 'HEAD', redirect: 'manual', cache: 'no-store' });
+      }
+      expect(click.mock.instances[0].getAttribute('href')).toBe('/motion/_svc/api/render/native-1/download?projectId=demo');
+      expect(tab.location.href).toBe(view);
+    } finally {
+      disconnect();
+    }
+  });
+
+  it('downloads a local browser export without a network check', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch');
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    render({ localBlobUrl: 'blob:local-render', browserLocal: true });
+    await act(async () => download().click());
+    expect(fetch).not.toHaveBeenCalled();
+    expect(click.mock.instances[0].getAttribute('href')).toBe('blob:local-render');
   });
 
   it('preserves one usage click when cancelling and keeps opening on its recovery event', async () => {
@@ -71,12 +113,12 @@ describe('export task recovery', () => {
   });
 
   it('retains filename access only for legacy history without a native attempt identity', async () => {
-    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 200 }));
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 302 }));
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     render({ nativeJobId: undefined });
     expect(host.querySelector('img')?.getAttribute('src')).toBe('/api/projects/demo/renders/file/j1.gif');
     await act(async () => download().click());
-    expect(fetch).toHaveBeenCalledWith('/api/projects/demo/renders/file/j1.gif', expect.objectContaining({ method: 'HEAD' }));
+    expect(fetch).toHaveBeenCalledWith('/api/projects/demo/renders/file/j1.gif', expect.objectContaining({ method: 'HEAD', redirect: 'manual' }));
     expect(click.mock.instances[0].getAttribute('href')).toBe('/api/projects/demo/renders/file/j1.gif?download=1');
   });
 
@@ -200,7 +242,7 @@ describe('export task recovery', () => {
     expect(click).toHaveBeenCalledOnce();
     expect(click.mock.instances[0].getAttribute('href')).toBe('/api/render/native-1/download?projectId=demo');
     expect(fetch.mock.calls).toHaveLength(3);
-    expect(fetch.mock.calls.every(([path, init]) => path === '/api/render/native-1/view?projectId=demo' && init?.method === 'HEAD')).toBe(true);
+    expect(fetch.mock.calls.every(([path, init]) => path === '/api/render/native-1/view?projectId=demo' && init?.method === 'HEAD' && init.redirect === 'manual')).toBe(true);
   });
 
   it('does not turn an access-check connection error into a deleted-file claim', async () => {
