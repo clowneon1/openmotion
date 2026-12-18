@@ -876,6 +876,11 @@ test("the site merge API dispatch cannot enter the usual image matrix or upload 
   ).split("\n  site-merge-api:\n");
   assert.match(regular, /prepare:[^]*?if: .*&& !inputs.site_merge_api/);
   assert.match(regular, /build-and-push:[^]*?needs: prepare/);
+  const prepare = regular.split("  build-and-push:")[0];
+  assert.match(
+    prepare,
+    /if \[\[ "\$GITHUB_REF" == "refs\/heads\/feat\/site-merge-motion-origin" \]\]; then\s+echo "[^"]*site_merge_api=true and publish_latest=false[^"]*"\s+exit 1\s+fi\s+registry_owner=/,
+  );
   assert.match(
     isolated,
     /github.event_name == 'workflow_dispatch' && inputs.site_merge_api && !inputs.publish_latest/,

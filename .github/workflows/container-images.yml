@@ -44,6 +44,11 @@ jobs:
         run: |
           set -euo pipefail
 
+          if [[ "$GITHUB_REF" == "refs/heads/feat/site-merge-motion-origin" ]]; then
+            echo "::error::Site merge builds require site_merge_api=true and publish_latest=false."
+            exit 1
+          fi
+
           registry_owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
           sha_tag="sha-${GITHUB_SHA::12}"
           full_sha_tag="sha-${GITHUB_SHA}"
