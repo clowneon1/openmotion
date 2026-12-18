@@ -155,6 +155,7 @@ export function connectHostRuntime(
   const releaseBase = connectServiceBase(
     env.serviceBase,
     env.shellAssetPrefix ?? (basePath && basePath !== "/" ? basePath + "/_shell" : undefined),
+    basePath,
   );
   let disconnect: () => void;
   try {

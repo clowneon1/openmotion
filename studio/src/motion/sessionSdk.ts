@@ -1,3 +1,4 @@
+import { serviceMountPath } from "../../../shared/motion-service-url";
 import { connectServiceSession, serviceAccountChanged } from "./runtime/diagnosticRequests";
 import type { MountContext, SessionAccount, SignInRequest } from "@opendesignai/contracts";
 import { createShellSdk } from "@opendesignai/shell-sdk";
@@ -20,6 +21,19 @@ function normalizeAccount(account: SessionAccount): SessionAccount {
     default:
       return { state: "unavailable" };
   }
+}
+
+function sessionChange(previous: SessionAccount | null, next: SessionAccount) {
+  if (previous?.state === "signed-out" && next.state === "signed-in") return "login";
+  if (previous?.state !== "signed-in") return;
+  if (next.state === "signed-out") return "logout";
+  if (
+    next.state === "signed-in" &&
+    previous.user?.id &&
+    next.user?.id &&
+    previous.user.id !== next.user.id
+  )
+    return "switch";
 }
 
 function createSessionBinding(
@@ -47,15 +61,62 @@ function createSessionBinding(
     }
     for (const listener of listeners) listener();
   };
-  const unsubscribe = sdk.session.on("accountChanged", (account) => {
+  let channel: BroadcastChannel | undefined;
+  let refreshing = false;
+  const applyAccount = (account: SessionAccount) => {
     revision++;
     serviceAccountChanged(sdk.session, account.state);
     if (isCurrentCache()) invalidateGatewayCache();
     publish(account);
+  };
+  const unsubscribe = sdk.session.on("accountChanged", (account) => {
+    const reason = channel && !refreshing && sessionChange(snapshot.account, account);
+    applyAccount(account);
+    if (reason) channel?.postMessage({ type: "od-session-changed", source: "studio", reason });
   });
+
+  function connectPeers() {
+    if (
+      standalone ||
+      disposed ||
+      channel ||
+      serviceMountPath() !== "/studio/motion" ||
+      typeof BroadcastChannel === "undefined"
+    )
+      return;
+    try {
+      channel = new BroadcastChannel("od:session");
+    } catch {
+      // fail-open: the host session still works when browser storage policy disables channels.
+      return;
+    }
+    let latest = 0;
+    channel.onmessage = async ({ data }) => {
+      if (
+        disposed ||
+        data?.type !== "od-session-changed" ||
+        (data.source !== "studio" && data.source !== "cloud") ||
+        !["logout", "login", "switch"].includes(data.reason)
+      )
+        return;
+      // A notification has no authority over identity. A newer host event wins over this read.
+      const request = ++latest;
+      const atRevision = ++revision;
+      refreshing = true;
+      try {
+        const result = await sdk.session.getAccount({ refresh: true });
+        if (!disposed && revision === atRevision && result.ok) applyAccount(result.data);
+      } catch {
+        // fail-open: notifications are hints, so retain the confirmed account if refresh fails.
+      } finally {
+        if (request === latest) refreshing = false;
+      }
+    };
+  }
 
   return {
     sdk,
+    connectPeers,
     standalone,
     diskless,
     snapshot: () => snapshot,
@@ -79,6 +140,7 @@ function createSessionBinding(
     dispose() {
       if (disposed) return;
       disposed = true;
+      channel?.close();
       listeners.clear();
       unsubscribe();
     },
@@ -100,6 +162,7 @@ export function connectMotionSession(
   const binding = createSessionBinding(bridge, standalone, diskless);
   const disconnectService = standalone ? undefined : connectServiceSession(binding.sdk.session);
   const connect = () => {
+    binding.connectPeers();
     bindings.add(binding);
     notify();
   };

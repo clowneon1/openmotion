@@ -1,5 +1,5 @@
 // Browser mount state only. Shared URL builders used outside Studio keep their root paths.
-let mount: { base: string; shell: string } | undefined;
+let mount: { base: string; shell: string; studio: boolean } | undefined;
 
 function checkedPath(value: unknown): string {
   const base = typeof value === "string" ? value.replace(/\/+$/, "") : "";
@@ -9,9 +9,20 @@ function checkedPath(value: unknown): string {
   return base;
 }
 
-export function connectServiceBase(value: unknown, shellAssetPrefix?: string): () => void {
+export function connectServiceBase(
+  value: unknown,
+  shellAssetPrefix?: string,
+  navigationBase?: string,
+): () => void {
   const base = checkedPath(value);
-  const current = { base, shell: base ? checkedPath(shellAssetPrefix) : "" };
+  const current = {
+    base,
+    shell: base ? checkedPath(shellAssetPrefix) : "",
+    studio:
+      Boolean(base) &&
+      (navigationBase === "/studio/motion" ||
+        (navigationBase === undefined && base === "/studio/_api/motion")),
+  };
   mount = current;
   return () => {
     if (mount === current) mount = undefined;
@@ -27,6 +38,7 @@ export function serviceBase(): string {
 }
 
 export function serviceMountPath(): string {
+  if (mount?.studio) return "/studio/motion";
   return serviceBase().replace(/\/_svc$/, "");
 }
 
