@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { Hono, type Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
+import type { AuthEnv } from "../auth/middleware.ts";
 import { hasMinRole, hasScope, type AuthContext } from "../contracts/auth.ts";
 import { CloudError, isCloudError } from "../contracts/errors.ts";
 import type { CatalogTemplateKind } from "../db/schema/blobs-assets.ts";
@@ -15,7 +16,7 @@ import {
 } from "../services/catalog-service.ts";
 
 export type CatalogRouteEnv = {
-  Variables: {
+  Variables: Pick<AuthEnv["Variables"], "mergedSite"> & {
     auth?: AuthContext;
     authContext?: AuthContext;
   };
@@ -63,6 +64,13 @@ function parseOptionalInt(value: string | undefined, fallback: number, name: str
     });
   }
   return parsed;
+}
+
+function catalogView(c: Context<CatalogRouteEnv>) {
+  return {
+    locale: c.req.query("locale") || undefined,
+    serviceBase: c.get("mergedSite")?.serviceBase,
+  };
 }
 
 function parseOptionalKind(value: string | undefined): CatalogTemplateKind | undefined {
@@ -315,7 +323,6 @@ export function createCatalogRoutes(deps: CatalogRoutesDeps): Hono<CatalogRouteE
   app.get(`${base}/templates`, async (c) => {
     const query = c.req.query("query") ?? "";
     const category = c.req.query("category") ?? "all";
-    const locale = c.req.query("locale") || undefined;
     const kind = parseOptionalKind(c.req.query("kind"));
     const offset = parseOptionalInt(c.req.query("offset"), 0, "offset");
     const limit = parseOptionalInt(c.req.query("limit"), 60, "limit");
@@ -329,7 +336,7 @@ export function createCatalogRoutes(deps: CatalogRoutesDeps): Hono<CatalogRouteE
       limit,
       grouped,
       covered,
-      locale,
+      ...catalogView(c),
       kind,
     });
     return buildCatalogListResponse(
@@ -342,7 +349,6 @@ export function createCatalogRoutes(deps: CatalogRoutesDeps): Hono<CatalogRouteE
   app.get(`${base}/template-catalog`, async (c) => {
     const query = c.req.query("query") ?? "";
     const category = c.req.query("category") ?? "featured";
-    const locale = c.req.query("locale") || undefined;
     const kind = parseOptionalKind(c.req.query("kind"));
     const offset = parseOptionalInt(c.req.query("offset"), 0, "offset");
     const limit = parseOptionalInt(c.req.query("limit"), 6, "limit");
@@ -356,7 +362,7 @@ export function createCatalogRoutes(deps: CatalogRoutesDeps): Hono<CatalogRouteE
       limit,
       grouped,
       covered,
-      locale,
+      ...catalogView(c),
       kind,
     });
     return buildCatalogListResponse(page, c.req.header("if-none-match"));
@@ -409,8 +415,7 @@ export function createCatalogRoutes(deps: CatalogRoutesDeps): Hono<CatalogRouteE
 
   // 6. Template detail
   app.get(`${base}/templates/:id`, async (c) => {
-    const locale = c.req.query("locale") || undefined;
-    const detail = await catalog.getTemplate(c.req.param("id"), { locale });
+    const detail = await catalog.getTemplate(c.req.param("id"), catalogView(c));
     return buildPublicJsonResponse({ template: detail, ...detail }, c.req.header("if-none-match"));
   });
 

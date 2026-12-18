@@ -143,14 +143,15 @@ export function buildTemplateRecipe(template: GalleryTemplate): string {
 // Public Port & DTO Contracts
 // ---------------------------------------------------------------------------
 
-export interface CatalogListOptions {
+type CatalogView = { locale?: string; serviceBase?: string };
+
+export interface CatalogListOptions extends CatalogView {
   category?: string;
   query?: string;
   offset?: number;
   limit?: number;
   grouped?: boolean;
   covered?: boolean;
-  locale?: string;
   kind?: CatalogTemplateKind;
 }
 
@@ -315,7 +316,7 @@ async function cloneOnce(
 export interface CatalogPort {
   listTemplates(options?: CatalogListOptions): Promise<CatalogListResult>;
   listBuiltinTemplates(locale?: string): Promise<GalleryTemplate[]>;
-  getTemplate(templateId: string, options?: { locale?: string }): Promise<CatalogTemplateDetail>;
+  getTemplate(templateId: string, options?: CatalogView): Promise<CatalogTemplateDetail>;
   headPosterAsset(templateId: string): Promise<CatalogHead>;
   resolvePosterAsset(
     templateId: string,
@@ -598,7 +599,8 @@ export class CatalogService implements CatalogPort {
     this.presignGetTtlSec = deps.presignGetTtlSec ?? DEFAULT_PRESIGN_GET_TTL_SEC;
   }
 
-  private async loadTemplateIndex(options: Pick<CatalogListOptions, "kind" | "locale">) {
+  private async loadTemplateIndex(options: CatalogListOptions) {
+    const serviceBase = options.serviceBase ?? this.serviceBase;
     if (this.prismCatalog) {
       const includePrism = options.kind !== "builtin";
       const publication = includePrism ? this.prismCatalog.getPublication() : undefined;
@@ -609,14 +611,14 @@ export class CatalogService implements CatalogPort {
         options.locale ?? this.defaultLocale,
         this.defaultLocale,
       );
-      const key = (options.kind ?? "all") + "/" + locale;
+      const key = JSON.stringify([options.kind, locale, serviceBase]);
       const cards = this.publishedCards.get(cms) ?? new Map<string, GalleryTemplate[]>();
       let items = cards.get(key);
       if (!items) {
         const builtins =
           options.kind === "prism" ? [] : BUILTIN_TEMPLATES.map(builtinTemplateMetadata);
         const rows = [...cms].sort((a, b) => a.sortOrder - b.sortOrder).concat(builtins);
-        items = rows.map((row) => projectRowToGalleryTemplate(row, locale, this.serviceBase));
+        items = rows.map((row) => projectRowToGalleryTemplate(row, locale, serviceBase));
         cards.set(key, items);
         this.publishedCards.set(cms, cards);
       }
@@ -650,7 +652,7 @@ export class CatalogService implements CatalogPort {
       .filter((row) => row.kind === "builtin")
       .sort((a, b) => a.sortOrder - b.sortOrder);
     const ordered = [...prismRows, ...builtinRows];
-    const items = ordered.map((row) => projectRowToGalleryTemplate(row, locale, this.serviceBase));
+    const items = ordered.map((row) => projectRowToGalleryTemplate(row, locale, serviceBase));
     return { items, catalogVersion: ordered[0]?.catalogVersion ?? "empty", catalogReady: true };
   }
 
@@ -719,10 +721,7 @@ export class CatalogService implements CatalogPort {
     return template;
   }
 
-  async getTemplate(
-    templateId: string,
-    options: { locale?: string } = {},
-  ): Promise<CatalogTemplateDetail> {
+  async getTemplate(templateId: string, options: CatalogView = {}): Promise<CatalogTemplateDetail> {
     const id = validateTemplateId(templateId);
     const source = this.prismCatalog ? await this.getPreparedTemplateForClone(id) : undefined;
     const row = source ?? (await this.requireTemplateRow(id));
@@ -734,10 +733,11 @@ export class CatalogService implements CatalogPort {
         .where(eq(catalogTemplateFiles.templateId, id))
         .orderBy(asc(catalogTemplateFiles.path)));
 
+    const serviceBase = options.serviceBase ?? this.serviceBase;
     const gallery = projectRowToGalleryTemplate(
       row,
       options.locale ?? this.defaultLocale,
-      this.serviceBase,
+      serviceBase,
     );
     const instructions = row.instructionsMd ?? buildTemplateRecipe(gallery);
     const files: CatalogFileSummary[] = fileRows.map((file) => ({
@@ -757,7 +757,7 @@ export class CatalogService implements CatalogPort {
       ...(row.motionMd !== null
         ? {
             motionDocument: {
-              path: `${this.serviceBase}/api/template-source/${encodeURIComponent(row.id)}/motion.md`,
+              path: `${serviceBase}/api/template-source/${encodeURIComponent(row.id)}/motion.md`,
               content: row.motionMd,
             },
           }
