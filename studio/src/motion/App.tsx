@@ -228,7 +228,12 @@ function renderMotion(
         <I18nProvider>
           <StudioThemeRoot.Provider value={mountRoot}>
             <IconContext.Provider value={readIconTokens(mountRoot)}>
-              <MotionDomScope hosted>
+              <MotionDomScope
+                hosted
+                siteSidebar={
+                  ctx.basePath === "/studio/motion" && el.dataset.odSiteSidebar === "true"
+                }
+              >
                 <MotionAppShell languageRoot={mountRoot}>
                   <HostedCampaignProvider>
                     <ExploreReturnContext.Provider value={exploreReturn}>

@@ -177,7 +177,7 @@ it.each([
 
 async function withMountedEditor(
   check: (target: HTMLDivElement, shell: ReturnType<typeof createFakeHost>) => Promise<void>,
-  options?: { serviceBase: string; home: boolean },
+  options?: { serviceBase: string; home: boolean; basePath?: string; siteSidebar?: string },
 ) {
   const projectId = "11111111-1111-1111-1111-111111111111";
   const artifact = { id: projectId, projectId, kind: "motion-project", title: "First project" };
@@ -196,14 +196,16 @@ async function withMountedEditor(
     }
     return fallback(input, init);
   });
-  history.replaceState(null, "", options?.home ? "/motion" : `/motion/editor/${projectId}`);
+  const basePath = options?.basePath ?? "/motion";
+  history.replaceState(null, "", options?.home ? basePath : `${basePath}/editor/${projectId}`);
   const target = document.createElement("div");
   target.dataset.odProduct = "motion";
+  if (options?.siteSidebar !== undefined) target.dataset.odSiteSidebar = options.siteSidebar;
   document.body.append(target);
   let unmount: (() => void) | undefined;
   const shell = createFakeHost({
     product: "motion",
-    basePath: "/motion",
+    basePath,
     locale: "en",
     env: { features: { diskless: false } },
   });
@@ -480,3 +482,43 @@ it.each([false, true])(
     );
   },
 );
+
+const merged = { basePath: "/studio/motion", serviceBase: "/studio/_api/motion" };
+
+it.each([
+  { ...merged, siteSidebar: "true", header: false },
+  { ...merged, siteSidebar: undefined, header: true },
+  { ...merged, siteSidebar: "false", header: true },
+  { basePath: "/motion", serviceBase: "/motion/_svc", siteSidebar: "true", header: true },
+])(
+  "selects site navigation at $basePath with sidebar=$siteSidebar",
+  async ({ header, ...options }) => {
+    await withMountedEditor(
+      async (target) => {
+        expect(target.querySelector("h1")?.textContent).toContain("Motion Studio");
+        for (const selector of [
+          ".om-app-header",
+          ".om-app-brand",
+          'nav[aria-label="Creative studio"]',
+          ".om-workspace-search-trigger",
+          '[data-od-header-slot="actions"]',
+        ]) {
+          expect(target.querySelectorAll(selector), selector).toHaveLength(header ? 1 : 0);
+        }
+      },
+      { ...options, home: true },
+    );
+  },
+);
+
+it("keeps the project panel and its tools under the site sidebar", async () => {
+  await withMountedEditor(
+    async (target) => {
+      expect(target.querySelector(".om-app-header")).toBeNull();
+      const panel = target.querySelector("#om-project-navigation");
+      expect(panel?.textContent).toContain("First project");
+      expect(panel?.querySelector('[aria-label="Settings"]')).toBeTruthy();
+    },
+    { ...merged, home: false, siteSidebar: "true" },
+  );
+});

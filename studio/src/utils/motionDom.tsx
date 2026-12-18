@@ -2,14 +2,16 @@ import { createContext, useCallback, useContext, useState, type ReactNode, type 
 import { createPortal } from "react-dom";
 import { bindMotionPortalContainer, motionPortalContainer } from "./motionDomTarget";
 
-const MotionDomContext = createContext<{ container: HTMLDivElement; hosted: boolean } | null>(null);
+const MotionDomContext = createContext<{ container: HTMLDivElement; hosted: boolean; siteSidebar: boolean } | null>(null);
 export const OverlayPortalContext = createContext<RefObject<HTMLDivElement | null> | null>(null);
 
 export function MotionDomScope({
   hosted = false,
+  siteSidebar = false,
   children,
 }: {
   hosted?: boolean;
+  siteSidebar?: boolean;
   children: ReactNode;
 }) {
   const [container, setContainer] = useState<HTMLDivElement | null>(null);
@@ -21,7 +23,7 @@ export function MotionDomScope({
   return (
     <>
       {container && (
-        <MotionDomContext.Provider value={{ container, hosted }}>
+        <MotionDomContext.Provider value={{ container, hosted, siteSidebar }}>
           {children}
         </MotionDomContext.Provider>
       )}
@@ -36,6 +38,10 @@ export function useMotionPortalContainer(): HTMLElement {
 
 export function useHostedMotion(): boolean {
   return useContext(MotionDomContext)?.hosted ?? false;
+}
+
+export function useSiteSidebar(): boolean {
+  return useContext(MotionDomContext)?.siteSidebar ?? false;
 }
 
 export function useOverlayPortalContainer() {
