@@ -70,6 +70,8 @@ export function useTimelinePlayer({
 }: UseTimelinePlayerOptions = {}) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const rafRef = useRef<number>(0);
+  const metadataPass = useRef(0);
+  useEffect(() => () => { metadataPass.current++; }, []);
   const probeIntervalRef = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
   const pendingSeekRef = useRef<number | null>(null);
   const isRefreshingRef = useRef(false);
@@ -136,6 +138,8 @@ export function useTimelinePlayer({
 
       // Asynchronously enrich media elements still missing sourceDuration
       // (header-only probe, cheap), applying each resolved value to the store.
+      const pass = ++metadataPass.current;
+      const epoch = state.timelineSessionEpoch;
       void probeMissingSourceDurations(
         mergedElements,
         state.timelineProjectId,
@@ -148,6 +152,7 @@ export function useTimelinePlayer({
             return { elements: patched };
           });
         },
+        () => pass === metadataPass.current && epoch === usePlayerStore.getState().timelineSessionEpoch,
       );
     },
     [setElements, requestTimelineReady, setDuration],
@@ -597,6 +602,7 @@ export function useTimelinePlayer({
   });
 
   const resetPlayer = useCallback(() => {
+    metadataPass.current++;
     stopRAFLoop();
     stopReverseLoop();
     cancelPendingLoad();

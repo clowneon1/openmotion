@@ -55,6 +55,31 @@ describe("mediaUrlSourceOptions", () => {
     await expect(mediaUrlSourceOptions("probe").fetchFn(URL_WITH_PATH)).rejects.toBe(abort);
   });
 
+  it.each(["fetch", "body"])("treats a cancelled probe %s rejecting with TypeError as an abort", async phase => {
+    const stop = new AbortController();
+    const failure = new TypeError("Failed to fetch");
+    const pending = Promise.withResolvers<Response>();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        stop.signal.addEventListener("abort", () => controller.error(failure));
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn(() => pending.promise));
+    const { fetchFn, getRetryDelay } = mediaUrlSourceOptions("probe");
+    const read = fetchFn(URL_WITH_PATH, { signal: stop.signal }).then(response => response.arrayBuffer());
+    if (phase === "body") {
+      pending.resolve(new Response(body));
+      await vi.waitFor(() => expect(body.locked).toBe(true));
+    }
+    stop.abort("left editor");
+    if (phase === "fetch") pending.reject(failure);
+    const error = await read.catch(reason => reason);
+    expect(error).toMatchObject({ name: "AbortError" });
+    expect(getRetryDelay(1, error)).toBeNull();
+    reportMediaFetchFailure(error);
+    expect(captureBrowserException).not.toHaveBeenCalled();
+  });
+
   it("retries a network failure twice, then gives up and records the retries", () => {
     const { getRetryDelay } = mediaUrlSourceOptions("probe");
     const failure = new MediaFetchError("probe", null, "TypeError");

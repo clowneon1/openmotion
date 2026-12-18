@@ -8,7 +8,7 @@ import { useStudioShellContextOptional } from '../../contexts/StudioContext';
 import type { TimelineElement } from '../store/timelineElement';
 import { usePlayerStore } from '../store/playerStore';
 import { probeMediaUrl } from '../lib/mediaProbe';
-import { resolveProjectMediaUrl } from './thumbnailUtils';
+import { resolveProbeSource } from './thumbnailUtils';
 import { useTimelineReadOnlyPress } from './timelineReadOnly';
 
 const buttonClass = 'flex h-6 w-6 shrink-0 items-center justify-center rounded text-text-3 hover:bg-hover hover:text-text-0 disabled:opacity-40';
@@ -27,13 +27,13 @@ export function TimelineTrackAudioControls({ elements, trackLabel, isAudioOnly, 
   const readOnly = useTimelineReadOnlyPress();
   const projectId = usePlayerStore(state => state.timelineProjectId);
   const sourceUrl = (el: TimelineElement) =>
-    resolveProjectMediaUrl(el.src, projectId, window.location.origin) ?? undefined;
+    resolveProbeSource(el.src, projectId) ?? undefined;
   const sources = JSON.stringify([...new Set(elements.filter(el => el.tag === 'video').map(sourceUrl).filter((src): src is string => !!src))]);
   const [sourceAudio, setSourceAudio] = useState<Record<string, boolean>>({});
   useEffect(() => {
     let active = true;
     void Promise.all((JSON.parse(sources) as string[]).map(async src => {
-      const metadata = await probeMediaUrl(src);
+      const metadata = await probeMediaUrl(src, () => active);
       return metadata ? [src, metadata.hasAudio] as const : null;
     })).then(results => {
       if (active) setSourceAudio(Object.fromEntries(results.filter(result => result !== null)));

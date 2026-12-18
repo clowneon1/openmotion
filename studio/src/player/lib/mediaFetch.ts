@@ -57,7 +57,7 @@ function rangesReadable(init: RequestInit | undefined, response: Response): bool
   return response.status === 206 && asked !== undefined && shown === asked;
 }
 
-const isAbort = (error: unknown) => (error as { name?: unknown } | null)?.name === "AbortError";
+export const isMediaReadAbort = (error: unknown) => (error as { name?: unknown } | null)?.name === "AbortError";
 
 function networkCode(error: unknown): string {
   const cause = (error as { cause?: { code?: unknown } } | null)?.cause;
@@ -67,7 +67,7 @@ function networkCode(error: unknown): string {
 }
 
 const typedFailure = (reader: MediaReader, error: unknown, start: number) =>
-  isAbort(error) ? error : new MediaFetchError(reader, null, networkCode(error), start);
+  isMediaReadAbort(error) ? error : new MediaFetchError(reader, null, networkCode(error), start);
 
 /**
  * A stalled body ignores every signal, so a silent one is aborted. The wait for the answer is not
@@ -102,10 +102,14 @@ function watchedRequest(reader: MediaReader, parents: readonly AbortSignal[], en
       void pending.then(resolve, reject).finally(() => clearTimeout(timer));
     });
   };
-  const failure = (error: unknown, start: number) =>
-    stalled
-      ? new MediaFetchError(reader, null, "stalled", start)
-      : typedFailure(reader, error, start);
+  const failure = (error: unknown, start: number) => {
+    if (stalled) return new MediaFetchError(reader, null, "stalled", start);
+    // A cancelled fetch or body read can reject with TypeError instead of AbortError.
+    if (reader === "probe" && controller.signal.aborted && !isMediaReadAbort(error)) {
+      return new DOMException("Media probe cancelled", "AbortError");
+    }
+    return typedFailure(reader, error, start);
+  };
   return { signal: controller.signal, wait, done, failure, end };
 }
 
@@ -206,6 +210,7 @@ export function mediaUrlSourceOptions(reader: MediaReader, requireBoundedRanges 
     return typedResponse(response, asked, request);
   };
   const getRetryDelay = (_previousAttempts: number, error: unknown): number | null => {
+    if (reader === "probe" && isMediaReadAbort(error)) return null;
     const start = error instanceof MediaFetchError ? error.start : null;
     const failed = failuresByStart.get(start) ?? 0;
     const clientError =

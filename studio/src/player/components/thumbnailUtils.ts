@@ -199,3 +199,17 @@ export function resolveProjectMediaUrl(
   }
   return /^(?:https?:|data:|blob:|\/)/i.test(src) ? src : null;
 }
+
+/** Wait for project identity before probing an isolated lease via the Studio session. */
+export function resolveProbeSource(src: string | undefined, projectId: string | null): string | null {
+  if (!projectId && src && /^https?:/i.test(src)) {
+    try {
+      const url = new URL(src);
+      if (url.origin === isolatedPreviewOrigin() &&
+          /^\/api\/projects\/[^/]+\/preview\/~assets\/[^/]+\/.+/.test(url.pathname)) return null;
+    } catch {
+      return src;
+    }
+  }
+  return resolveProjectMediaUrl(src, projectId, window.location.origin);
+}

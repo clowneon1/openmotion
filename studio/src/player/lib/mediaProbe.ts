@@ -1,6 +1,6 @@
-import { resolveProjectMediaUrl } from "../components/thumbnailUtils";
+import { resolveProbeSource } from "../components/thumbnailUtils";
 import { TIMELINE_VIEWPORT_BUDGETS } from "./timelineViewportBudgets";
-import { mediaUrlSourceOptions, reportMediaFetchFailure } from "./mediaFetch";
+import { isMediaReadAbort, mediaUrlSourceOptions, reportMediaFetchFailure } from "./mediaFetch";
 
 export interface MediaProbeResult {
   duration: number;
@@ -15,19 +15,29 @@ interface CachedProbe {
   lastAccess: number;
 }
 
+type ProbeConsumer = () => boolean;
+
+interface PendingProbe {
+  promise: Promise<MediaProbeResult | null>;
+  consumers: Set<ProbeConsumer>;
+  cancelReads?: () => void;
+}
+
+const alwaysCurrent = () => true;
 const cache = new Map<string, CachedProbe>();
-const inflight = new Map<string, Promise<MediaProbeResult | null>>();
+const inflight = new Map<string, PendingProbe>();
 // URLs whose probe failed (CORS, 404, non-media). Remembered so the rAF-driven
 // timeline re-derive doesn't re-fetch them every frame and flood the console.
 const failed = new Map<string, { failedAt: number; lastAccess: number }>();
 let accessSequence = 0;
 let activeProbes = 0;
-let registryEpoch = 0;
-const probeQueue: Array<{
+
+interface QueuedProbe {
   key: string;
-  epoch: number;
   resolve: (result: MediaProbeResult | null) => void;
-}> = [];
+}
+
+const probeQueue: QueuedProbe[] = [];
 
 let mediabunnyModule: typeof import("mediabunny") | null | false = null;
 
@@ -51,14 +61,16 @@ function normalizeUrl(url: string): string {
   }
 }
 
-async function probeOne(url: string): Promise<MediaProbeResult | null> {
+async function probeOne(url: string, pending: PendingProbe): Promise<MediaProbeResult | null> {
   const mb = await loadMediabunny();
-  if (!mb) return null;
+  if (!mb || inflight.get(url) !== pending) return null;
 
+  const options = mediaUrlSourceOptions("probe");
   const input = new mb.Input({
-    source: new mb.UrlSource(url, mediaUrlSourceOptions("probe")),
+    source: new mb.UrlSource(url, options),
     formats: mb.ALL_FORMATS,
   });
+  pending.cancelReads = options.cancelReads;
   try {
     const duration = await input.getDurationFromMetadata();
     if (duration == null || !Number.isFinite(duration) || duration <= 0) return null;
@@ -74,11 +86,9 @@ async function probeOne(url: string): Promise<MediaProbeResult | null> {
       hasAudio: audioTracks.length > 0,
     };
     return result;
-  } catch (error) {
-    reportMediaFetchFailure(error);
-    return null;
   } finally {
     input.dispose();
+    options.cancelReads();
   }
 }
 
@@ -86,10 +96,6 @@ function getCachedProbe(url: string): MediaProbeResult | undefined {
   const cached = cache.get(normalizeUrl(url));
   if (cached) cached.lastAccess = ++accessSequence;
   return cached?.result;
-}
-
-function resolveProbeSource(src: string, projectId: string | null): string | null {
-  return resolveProjectMediaUrl(src, projectId, window.location.origin);
 }
 
 function evictMetadataOverflow(): void {
@@ -136,6 +142,7 @@ export async function probeMissingSourceDurations<
   elements: T[],
   projectId: string | null,
   apply: (key: string, durationSeconds: number) => void,
+  isCurrent: ProbeConsumer = alwaysCurrent,
 ): Promise<void> {
   const needs = elements.flatMap((el) => {
     if (
@@ -154,8 +161,8 @@ export async function probeMissingSourceDurations<
   if (needs.length === 0) return;
   await Promise.allSettled(
     needs.map(async ({ el, source }) => {
-      const result = await probeMediaUrl(source);
-      if (result) apply(el.key ?? el.id, result.duration);
+      const result = await probeMediaUrl(source, isCurrent);
+      if (result && isCurrent()) apply(el.key ?? el.id, result.duration);
     }),
   );
 }
@@ -171,47 +178,70 @@ function hasFreshFailure(key: string): boolean {
   return false;
 }
 
-export async function probeMediaUrl(url: string): Promise<MediaProbeResult | null> {
+export async function probeMediaUrl(
+  url: string,
+  isCurrent: ProbeConsumer = alwaysCurrent,
+): Promise<MediaProbeResult | null> {
   const key = normalizeUrl(url);
   const cached = getCachedProbe(key);
   if (cached) return cached;
   if (hasFreshFailure(key)) return null;
 
-  let pending = inflight.get(key);
-  if (pending) return pending;
+  const existing = inflight.get(key);
+  if (existing) {
+    existing.consumers.add(isCurrent);
+    return existing.promise;
+  }
 
-  pending = new Promise<MediaProbeResult | null>((resolve) => {
-    probeQueue.push({ key, epoch: registryEpoch, resolve });
-    pumpProbeQueue();
+  const promise = new Promise<MediaProbeResult | null>((resolve) => {
+    probeQueue.push({ key, resolve });
   });
-  inflight.set(key, pending);
-  return pending;
+  if (!inflight.size) window.addEventListener("pagehide", retireProbes);
+  inflight.set(key, { promise, consumers: new Set([isCurrent]) });
+  pumpProbeQueue();
+  return promise;
 }
 
 function pumpProbeQueue(): void {
   while (activeProbes < TIMELINE_VIEWPORT_BUDGETS.concurrentMetadataJobs) {
     const queued = probeQueue.shift();
     if (!queued) return;
-    if (queued.epoch !== registryEpoch) {
-      queued.resolve(null);
-      continue;
-    }
     activeProbes++;
-    void probeOne(queued.key)
-      .then((result) => {
-        if (queued.epoch !== registryEpoch) return null;
-        inflight.delete(queued.key);
-        if (result) cache.set(queued.key, { result, lastAccess: ++accessSequence });
-        else failed.set(queued.key, { failedAt: Date.now(), lastAccess: ++accessSequence });
-        evictMetadataOverflow();
-        return result;
-      })
-      .then(queued.resolve)
-      .finally(() => {
-        activeProbes--;
-        pumpProbeQueue();
-      });
+    void runProbe(queued, inflight.get(queued.key)!);
   }
+}
+
+async function runProbe({ key, resolve }: QueuedProbe, pending: PendingProbe) {
+  let result: MediaProbeResult | null = null;
+  let interrupted = false;
+  try {
+    result = await probeOne(key, pending);
+  } catch (error) {
+    // Timeline discovery and track audio share a read. One component leaving
+    // must not mask a real failure for another consumer of the same URL.
+    interrupted = inflight.get(key) !== pending || isMediaReadAbort(error) ||
+      !Array.from(pending.consumers).some(isCurrent => isCurrent());
+    if (!interrupted) reportMediaFetchFailure(error);
+  } finally {
+    const current = inflight.get(key) === pending;
+    if (current) {
+      inflight.delete(key);
+      if (!inflight.size) window.removeEventListener("pagehide", retireProbes);
+      if (result) cache.set(key, { result, lastAccess: ++accessSequence });
+      else if (!interrupted) failed.set(key, { failedAt: Date.now(), lastAccess: ++accessSequence });
+      evictMetadataOverflow();
+    }
+    resolve(current ? result : null);
+    activeProbes--;
+    pumpProbeQueue();
+  }
+}
+
+function retireProbes(): void {
+  window.removeEventListener("pagehide", retireProbes);
+  for (const queued of probeQueue.splice(0)) queued.resolve(null);
+  for (const pending of inflight.values()) pending.cancelReads?.();
+  inflight.clear();
 }
 
 export function getMediaProbeDiagnostics() {
@@ -219,10 +249,8 @@ export function getMediaProbeDiagnostics() {
 }
 
 export function resetMediaProbeRegistry(): void {
-  registryEpoch++;
-  for (const queued of probeQueue.splice(0)) queued.resolve(null);
+  retireProbes();
   cache.clear();
   failed.clear();
-  inflight.clear();
   accessSequence = 0;
 }
