@@ -3,6 +3,8 @@ import { it } from "node:test";
 import { InMemoryAuthCache, OidcService, oidcConfigFromAppConfig } from "../../src/auth/index.ts";
 import { motionHttpPaths } from "../../src/openapi/paths.ts";
 import { resolveApiCorsAllowedOrigins } from "../../src/entrypoints/api.ts";
+import { BUILTIN_TEMPLATES } from "../../src/services/builtin-template-source.ts";
+import { PrismMotionCatalog } from "../../src/services/prism-motion-catalog.ts";
 import { createApiFixture } from "./api-app.fixture.ts";
 import { makeVelaConfig, signHs256Jwt, VELA_ISSUER } from "./oidc.fixture.ts";
 
@@ -281,4 +283,65 @@ it("recognizes an exact ingress-preserved Studio Host without trusting forwarded
   assert.equal((await login.finish()).headers.get("location"), "/studio/motion");
   const spoof = await start({ "x-forwarded-host": via.host, origin: studio }, "/studio/motion");
   assert.equal(spoof.redirect, legacy + mounted.MOTION_PUBLIC_BASE_PATH + "/auth/callback");
+});
+
+it("isolates cached guest poster links and validators across Studio and the original host", async (t) => {
+  const publication = Object.freeze([]);
+  t.mock.method(PrismMotionCatalog.prototype, "getPublication", () => publication);
+  const { app } = createApiFixture({
+    config: {
+      ...enabled,
+      PRISM_CONTENT_ENV: "dev",
+      PRISM_PUBLIC_ORIGIN: "https://prism.example.test",
+    },
+  });
+  const path = motionHttpPaths.templateCatalog + "?category=all&covered=true&limit=60";
+  const original = await app.request(path, { headers: { origin: studio } });
+  const etag = original.headers.get("etag");
+  assert.ok(etag);
+  const originalPage = await original.json();
+  const headers = { host: new URL(studio).host };
+  const merged = await app.request(path, { headers: { ...headers, "if-none-match": etag } });
+  assert.equal(merged.status, 200);
+  const { items } = await merged.json();
+  assert.equal(items.length, BUILTIN_TEMPLATES.length);
+  for (const [index, card] of items.entries()) {
+    const poster = motionHttpPaths.templates + "/" + card.id + "/poster";
+    assert.equal(card.posterUrl, prefix + poster);
+    assert.equal(originalPage.items[index].posterUrl, mounted.MOTION_PUBLIC_BASE_PATH + poster);
+    const asset = await app.request(poster, { headers });
+    assert.equal(asset.status, 200);
+    assert.equal(asset.headers.get("content-type"), "image/jpeg");
+  }
+  assert.deepEqual(await (await app.request(path)).json(), originalPage);
+});
+
+it("uses the configured Studio prefix for catalog media and detail without rewriting CDN URLs", async () => {
+  const base = "/custom/motion";
+  const { app, pgClient } = createApiFixture({
+    config: { ...enabled, MOTION_MERGED_SITE_AUTH_PREFIX: base },
+  });
+  const coverUrl = "https://cdn.example.test/poster.jpg";
+  pgClient.seed("catalog_templates", {
+    id: "demo",
+    kind: "prism",
+    catalog_version: "v1",
+    metadata: { localMedia: { preview: "preview.webm" }, entry: { coverUrl } },
+    motion_md: "Demo",
+  });
+  const list = await app.request(motionHttpPaths.templates, { headers: gateway });
+  const [card] = (await list.json()).templates;
+  const detail = await app.request(motionHttpPaths.templateDetail.replace(":id", "demo"), {
+    headers: gateway,
+  });
+  const template = await detail.json();
+  for (const item of [card, template]) {
+    assert.equal(item.posterUrl, coverUrl);
+    assert.equal(item.previewUrl, base + motionHttpPaths.templates + "/demo/preview");
+    assert.equal(
+      item.motionDocumentUrl,
+      base + motionHttpPaths.templateSource.replace(":id", "demo") + "/motion.md",
+    );
+  }
+  assert.equal(template.motionDocument.path, card.motionDocumentUrl);
 });
