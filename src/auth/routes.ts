@@ -1,3 +1,4 @@
+import { mountLegacyHandoff } from "./legacy-handoff.ts";
 import { mountOAuthDiscovery } from "./oauth-discovery.ts";
 import {
   extractLoginAttributionForOidc,
@@ -302,6 +303,7 @@ export function createAuthRoutes(deps: AuthRoutesDeps): Hono<AuthEnv> {
   };
 
   mountOAuthDiscovery(app, oauthCfg);
+  mountLegacyHandoff(app, deps);
 
   // -------------------------------------------------------------------------
   // Browser OIDC Login / Callback / Logout / Me
