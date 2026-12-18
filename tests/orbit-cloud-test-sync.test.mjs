@@ -869,3 +869,23 @@ test("supersession check preserves publication across excluded-path commits (inc
     false,
   );
 });
+
+test("the site merge API dispatch cannot enter the usual image matrix or upload maps", async () => {
+  const [regular, isolated] = (
+    await readFile(new URL("../.github/workflows/container-images.yml", import.meta.url), "utf8")
+  ).split("\n  site-merge-api:\n");
+  assert.match(regular, /prepare:[^]*?if: .*&& !inputs.site_merge_api/);
+  assert.match(regular, /build-and-push:[^]*?needs: prepare/);
+  assert.match(
+    isolated,
+    /github.event_name == 'workflow_dispatch' && inputs.site_merge_api && !inputs.publish_latest/,
+  );
+  assert.match(isolated, /test "\$GITHUB_REF" = refs\/heads\/feat\/site-merge-motion-origin/);
+  assert.match(isolated, /SOURCE: [a-f0-9]{40}\n/);
+  assert.match(isolated, /--target api [^]*--build-arg STUDIO_SOURCEMAP=false/);
+  assert.match(
+    isolated,
+    /tag="\$IMAGE:test-only-sm-api-\$SOURCE-\$GITHUB_RUN_ID-\$GITHUB_RUN_ATTEMPT"/,
+  );
+  assert.doesNotMatch(isolated, /sentry|secrets\.|:latest|workflow_call|orbit|matrix\./i);
+});

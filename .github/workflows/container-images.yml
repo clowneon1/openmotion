@@ -4,6 +4,10 @@ on:
   workflow_call:
   workflow_dispatch:
     inputs:
+      site_merge_api:
+        description: "Build only the pinned site merge Test API without Sentry or deployment"
+        type: boolean
+        default: false
       publish_latest:
         description: "Also update the :latest tag (allowed only on main after CI 'standalone' passes)"
         type: boolean
@@ -18,7 +22,7 @@ concurrency:
 jobs:
   prepare:
     name: Validate publish policy and compute tags
-    if: github.repository == 'nexu-io/openmotion'
+    if: github.repository == 'nexu-io/openmotion' && !inputs.site_merge_api
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -294,3 +298,43 @@ jobs:
             echo "| --- | --- | --- |"
             echo "| \`${TARGET_NAME}\` | \`${IMAGE_REF}:${SHA_TAG}\` | \`${DIGEST}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  site-merge-api:
+    if: >-
+      github.repository == 'nexu-io/openmotion' && github.repository_id == '1235403234' &&
+      github.event_name == 'workflow_dispatch' && inputs.site_merge_api && !inputs.publish_latest &&
+      github.ref == 'refs/heads/feat/site-merge-motion-origin' &&
+      github.workflow_ref == 'nexu-io/openmotion/.github/workflows/container-images.yml@refs/heads/feat/site-merge-motion-origin'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      SOURCE: 7103f2eac0f118c061f64a52bde78abf2db1be8c
+      IMAGE: ghcr.io/nexu-io/openmotion-api
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - name: Build the isolated API and verify its registry digest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/feat/site-merge-motion-origin
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          tag="$IMAGE:test-only-sm-api-$SOURCE-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform linux/amd64 --target api -f deploy/Dockerfile \
+            --build-arg STUDIO_SOURCEMAP=false --label ai.opendesign.scope=test-only \
+            --label "org.opencontainers.image.revision=$SOURCE" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --metadata-file "$RUNNER_TEMP/api.json" --tag "$tag" --push .
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/api.json")
+          docker buildx imagetools inspect "$IMAGE@$digest" --raw > "$RUNNER_TEMP/manifest.json"
+          test "sha256:$(sha256sum "$RUNNER_TEMP/manifest.json" | cut -d' ' -f1)" = "$digest"
+          printf 'Source %s\n\nTag %s\n\nImage %s@%s\n' "$SOURCE" "$tag" "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          echo "Test-only API $IMAGE@$digest"
