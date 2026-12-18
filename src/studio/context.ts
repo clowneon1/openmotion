@@ -53,6 +53,7 @@ export interface StudioQueuesPort {
 export interface StudioVariables {
   auth: AuthContext;
   previewAssetBase?: string;
+  mergedSite?: { origin: string; serviceBase: string };
 }
 
 export interface DisklessStudioDeps {

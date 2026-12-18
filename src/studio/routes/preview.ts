@@ -255,7 +255,8 @@ export function createStudioPreviewRoutes(
     const cacheControl =
       origin && !sceneFile ? "private, no-cache, no-transform" : "private, no-cache";
     // Isolated previews are served directly on the cookieless host.
-    const serviceBase = origin ? "" : (deps.serviceBase ?? "");
+    const site = c.get("mergedSite");
+    const serviceBase = origin ? "" : (site?.serviceBase ?? deps.serviceBase ?? "");
     const gsapBaseUrl = serviceBase + "/api/vendor/gsap/";
     const localBase = `${serviceBase}/api/projects/${encodeURIComponent(projectId)}/preview/`;
     const variant = createHash("sha256")
@@ -268,6 +269,7 @@ export function createStudioPreviewRoutes(
           capture,
           variables,
           origin ? PREVIEW_BRIDGE_VERSION : null,
+          ...(site ? [site] : []),
         ]),
       )
       .digest("hex");
@@ -304,7 +306,7 @@ export function createStudioPreviewRoutes(
           capture,
           variables,
           bridgeOrigin: origin || undefined,
-          studioOrigin: deps.studioOrigin,
+          studioOrigin: site?.origin ?? deps.studioOrigin,
           // Standalone clips already reference external project scripts, including thumbnail captures.
           cacheProjectScripts: !capture || compPath !== undefined,
           fontCssCache:
@@ -401,7 +403,7 @@ export function createStudioPreviewRoutes(
       const pt = c.req.query("pt");
       const suffix = pt ? `?pt=${encodeURIComponent(pt)}` : "";
       return c.redirect(
-        `${assetBase ? "" : (deps.serviceBase ?? "")}/api/projects/${encodeURIComponent(projectId)}/preview${suffix}`,
+        `${assetBase ? "" : (c.get("mergedSite")?.serviceBase ?? deps.serviceBase ?? "")}/api/projects/${encodeURIComponent(projectId)}/preview${suffix}`,
         302,
       );
     }

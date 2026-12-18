@@ -120,6 +120,8 @@ const rawConfigSchema = z.object({
   // Core service
   APP_PUBLIC_ORIGIN: z.string().url().default("http://127.0.0.1:4173"),
   MOTION_PUBLIC_BASE_PATH: z.string().optional().transform(normalizePublicBasePath),
+  MOTION_MERGED_SITE_ORIGIN: optionalUrl,
+  MOTION_MERGED_SITE_AUTH_PREFIX: optionalNonEmptyString,
   AUTH_COOKIE_PREFIX: z
     .string()
     .trim()
@@ -303,6 +305,29 @@ export function parseConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   }
 
   validateOidcTrustedHosts(config);
+  if (config.MOTION_MERGED_SITE_ORIGIN) {
+    const origin = new URL(config.MOTION_MERGED_SITE_ORIGIN);
+    const reserved = [
+      config.APP_PUBLIC_ORIGIN,
+      config.PREVIEW_PUBLIC_ORIGIN,
+      config.GAME_PLAY_PUBLIC_ORIGIN,
+      ...(config.OIDC_TRUSTED_HOSTS ?? []).map((host) => host.origin),
+    ];
+    if (
+      origin.protocol !== "https:" ||
+      origin.origin !== config.MOTION_MERGED_SITE_ORIGIN ||
+      origin.hostname.endsWith(".") ||
+      reserved.some((value) => value && new URL(value).hostname === origin.hostname) ||
+      config.APP_REDIRECT_FROM_HOSTS?.split(",").some(
+        (host) => host.trim().toLowerCase().replace(/:443$/, "") === origin.host,
+      )
+    )
+      throw new Error("INVALID_CONFIG: MOTION_MERGED_SITE_ORIGIN requires a distinct HTTPS origin");
+    const prefix = config.MOTION_MERGED_SITE_AUTH_PREFIX ?? "/studio/_api/motion";
+    if (!/^([/][A-Za-z0-9_~-][A-Za-z0-9._~-]*)+$/.test(prefix))
+      throw new Error("INVALID_CONFIG: MOTION_MERGED_SITE_AUTH_PREFIX requires a local path");
+    config.MOTION_MERGED_SITE_AUTH_PREFIX = prefix;
+  }
 
   // OpenDesign internal token requirement when live gateway mode is active on api or media worker.
   if (

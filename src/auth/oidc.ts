@@ -77,6 +77,7 @@ export interface OidcClientConfig {
   clientSecret?: string;
   callbackUrl: string;
   serviceBase?: string;
+  mergedSite?: boolean;
   postLogoutRedirectUri?: string;
   transactionNamespace?: string;
   scopes: string;
@@ -177,6 +178,21 @@ export class OidcService {
     if (cfg.jwks) {
       this.cachedJwks = cfg.jwks;
     }
+  }
+
+  forMergedSite(origin: string, serviceBase: string): OidcService {
+    const callbackUrl = origin + serviceBase + "/auth/callback";
+    return new OidcService(
+      {
+        ...this.cfg,
+        callbackUrl,
+        serviceBase,
+        mergedSite: true,
+        postLogoutRedirectUri: origin + "/studio/motion",
+        transactionNamespace: sha256Hex(JSON.stringify([origin, this.cfg.clientId, callbackUrl])),
+      },
+      this.cache,
+    );
   }
 
   private transactionKey(state: string): string {
@@ -314,7 +330,7 @@ export class OidcService {
     const txRecord: OidcTransactionRecord = {
       nonce,
       codeVerifier,
-      returnTo: assertSafeReturnTo(returnTo, this.cfg.serviceBase),
+      returnTo: assertSafeReturnTo(returnTo, this.cfg.serviceBase, this.cfg.mergedSite),
       txSecretHash: sha256Hex(txCookieValue),
       createdAt: Date.now(),
     };
@@ -387,22 +403,29 @@ export class OidcService {
       }
     }
 
+    const unverified = () => ({
+      returnTo: assertSafeReturnTo(null, this.cfg.serviceBase, this.cfg.mergedSite),
+      verified: false,
+    });
     if (!rawTx || !input.txCookieValue) {
-      return { returnTo: motionMountPath(this.cfg.serviceBase) || "/", verified: false };
+      return unverified();
     }
 
     let tx: OidcTransactionRecord;
     try {
       tx = JSON.parse(rawTx) as OidcTransactionRecord;
     } catch {
-      return { returnTo: motionMountPath(this.cfg.serviceBase) || "/", verified: false };
+      return unverified();
     }
 
     if (!timingSafeStringEqual(sha256Hex(input.txCookieValue), tx.txSecretHash)) {
-      return { returnTo: motionMountPath(this.cfg.serviceBase) || "/", verified: false };
+      return unverified();
     }
 
-    return { returnTo: assertSafeReturnTo(tx.returnTo, this.cfg.serviceBase), verified: true };
+    return {
+      returnTo: assertSafeReturnTo(tx.returnTo, this.cfg.serviceBase, this.cfg.mergedSite),
+      verified: true,
+    };
   }
 
   async completeCallback(
@@ -554,7 +577,7 @@ export class OidcService {
     return {
       membership,
       isNewUser: !existedBefore,
-      returnTo: assertSafeReturnTo(tx.returnTo, this.cfg.serviceBase),
+      returnTo: assertSafeReturnTo(tx.returnTo, this.cfg.serviceBase, this.cfg.mergedSite),
       oneTapVerified,
       idToken: tokenJson.id_token,
       motionSessionProof,

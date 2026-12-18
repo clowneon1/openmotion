@@ -35,8 +35,12 @@ export function silentSessionName(config: BrowserConfig, cookies: Record<string,
   return config.AUTH_COOKIE_PREFIX + "sso_session_" + signInBinding(config, cookies).slice(0, 16);
 }
 
-export function readBrowserSession(config: BrowserConfig, cookies: Record<string, string>) {
-  if (config.MOTION_PUBLIC_BASE_PATH) {
+export function readBrowserSession(
+  config: BrowserConfig,
+  cookies: Record<string, string>,
+  merged = false,
+) {
+  if (config.MOTION_PUBLIC_BASE_PATH || merged) {
     const silent = cookies[silentSessionName(config, cookies)];
     if (silent) return silent;
   }

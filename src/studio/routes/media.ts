@@ -325,7 +325,7 @@ export function createStudioMediaRoutes(
         sha256: file.sha256,
         sheets: (manifest.sheets ?? []).map((sheet) => ({
           ...sheet,
-          url: `${deps.serviceBase ?? ""}/api/projects/${encodeURIComponent(projectId)}/sprite-sheet/${sheet.index}/${encodedAssetPath}`,
+          url: `${c.get("mergedSite")?.serviceBase ?? deps.serviceBase ?? ""}/api/projects/${encodeURIComponent(projectId)}/sprite-sheet/${sheet.index}/${encodedAssetPath}`,
         })),
       };
       c.header("Cache-Control", "private, max-age=3600");

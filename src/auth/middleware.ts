@@ -37,6 +37,7 @@ export type AuthEnv = {
     auth: AuthContext;
     browserAuthHost: BrowserAuthHost;
     previewAssetBase?: string;
+    mergedSite?: { origin: string; serviceBase: string };
     csrfTokenHash?: string;
     sessionTokenHash?: string;
   };
@@ -183,10 +184,15 @@ export async function resolveOptionalTrackingAuth(
       return rawAuth ? { ...rawAuth, entry: "api" } : null;
     }
 
-    if (deps.config.MOTION_PUBLIC_BASE_PATH && requestedWorkspaceId !== null) return null;
+    const host = resolveBrowserAuthHost(deps.config, request);
+    if (
+      !host ||
+      ((deps.config.MOTION_PUBLIC_BASE_PATH || host.merged) && requestedWorkspaceId !== null)
+    )
+      return null;
     const cookies = parseCookies(request.headers.get("cookie"));
-    const sessionCookie = readBrowserSession(deps.config, cookies);
-    if (!sessionCookie || !resolveBrowserAuthHost(deps.config, request)) return null;
+    const sessionCookie = readBrowserSession(deps.config, cookies, host.merged);
+    if (!sessionCookie) return null;
 
     const resolved = await resolveBrowserSession(deps.store, sessionCookie, {
       authMode: deps.config.AUTH_MODE,
@@ -261,15 +267,16 @@ export function createAuthMiddleware(deps: AuthMiddlewareDeps): MiddlewareHandle
 
     // Branch B: Browser `om_session` cookie (authoritative PG `auth_sessions` + CSRF Origin check).
     const cookies = parseCookies(c.req.header("cookie"));
-    const sessionCookie = readBrowserSession(deps.config, cookies);
+    const host = resolveBrowserAuthHost(deps.config, c.req.raw);
+    const sessionCookie = readBrowserSession(deps.config, cookies, host?.merged);
     if (sessionCookie) {
-      if (deps.config.MOTION_PUBLIC_BASE_PATH && requestedWorkspaceId !== null) {
+      const mounted = Boolean(deps.config.MOTION_PUBLIC_BASE_PATH || host?.merged);
+      if (mounted && requestedWorkspaceId !== null) {
         return c.json(
           { code: "WORKSPACE_FORBIDDEN", error: "Use the active browser workspace." },
           403,
         );
       }
-      const host = resolveBrowserAuthHost(deps.config, c.req.raw);
       if (!host) return c.json({ code: "FORBIDDEN", error: "Untrusted browser host" }, 403);
       try {
         const resolved = await resolveBrowserSession(deps.store, sessionCookie, {
@@ -288,10 +295,7 @@ export function createAuthMiddleware(deps: AuthMiddlewareDeps): MiddlewareHandle
             401,
           );
         }
-        if (
-          isMutatingMethod(c.req.method) &&
-          !verifyCsrfOrigin(c.req.raw, host.origin, Boolean(deps.config.MOTION_PUBLIC_BASE_PATH))
-        ) {
+        if (isMutatingMethod(c.req.method) && !verifyCsrfOrigin(c.req.raw, host.origin, mounted)) {
           return c.json(
             {
               code: "FORBIDDEN",

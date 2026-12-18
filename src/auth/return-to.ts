@@ -3,9 +3,10 @@ import { motionMountPath, publicBasePath } from "../infra/public-base.ts";
 export function assertSafeReturnTo(
   raw: string | undefined | null,
   base = publicBasePath(),
+  merged = false,
 ): string {
-  const mount = motionMountPath(base);
-  const fallback = mount || "/";
+  const mount = merged ? "/studio" : motionMountPath(base);
+  const fallback = merged ? "/studio/motion" : mount || "/";
   if (!raw) return fallback;
   const trimmed = raw.trim();
   if (
@@ -35,6 +36,21 @@ export function assertSafeReturnTo(
     if (decoded.split("/").some((part) => part === "." || part === "..")) return fallback;
     const target = new URL(trimmed, "https://motion.invalid");
     const pathname = target.pathname;
+    if (merged) {
+      if (
+        pathname === base + "/auth/silent-complete" ||
+        pathname === base + "/auth/upgrade-handoff"
+      )
+        return trimmed;
+      if (
+        !pathname.startsWith("/studio/") ||
+        decoded === base ||
+        decoded.startsWith(base + "/") ||
+        /^\/studio\/(?:_api|_shell|mcp|oauth|\.well-known|auth)(?:\/|$)/i.test(decoded)
+      )
+        return fallback;
+      return trimmed;
+    }
     if (pathname !== mount && !pathname.startsWith(mount + "/")) return fallback;
     if (decoded === mount + "/_shell" || decoded.startsWith(mount + "/_shell/")) return fallback;
     const serviceTarget =

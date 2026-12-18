@@ -20,6 +20,7 @@ export interface PreviewTokenPayload {
   readonly wid: string;
   readonly pid: string;
   readonly assetLease?: string;
+  readonly studioOrigin?: string;
   readonly iat: number;
   readonly exp: number;
 }
@@ -28,6 +29,7 @@ export interface SignPreviewTokenInput {
   readonly workspaceId: string;
   readonly projectId: string;
   readonly assetLease?: string;
+  readonly studioOrigin?: string;
   readonly ttlSec?: number;
   readonly nowMs?: number;
 }
@@ -110,6 +112,7 @@ export function signPreviewToken(input: SignPreviewTokenInput, secret: string): 
     wid: input.workspaceId,
     pid: input.projectId,
     ...(input.assetLease && { assetLease: input.assetLease }),
+    ...(input.studioOrigin && { studioOrigin: input.studioOrigin }),
     iat: nowSec,
     exp,
   };
@@ -196,6 +199,7 @@ export function verifyPreviewToken(
     wid: payload.wid,
     pid: payload.pid,
     ...(payload.assetLease && { assetLease: payload.assetLease }),
+    ...(typeof payload.studioOrigin === "string" && { studioOrigin: payload.studioOrigin }),
     iat: payload.iat,
     exp: payload.exp,
   };

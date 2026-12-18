@@ -4,11 +4,11 @@ import { authCookies, DEFAULT_SESSION_TTL_SEC, signInBinding } from "./session.t
 import { randomBase64Url, sha256Hex, type AuthKeyValueCache } from "./store.ts";
 
 type Cookies = Record<string, string>;
-const attemptKey = (tx: string) => "om:auth:attempt:" + sha256Hex(tx);
 
 // Mounted login spans several requests and possibly several API replicas. Keep the
 // cancellation marker independent of the single-use OIDC state consumed at exchange.
-export function signInAttempts(config: AppConfig, cache: AuthKeyValueCache) {
+export function signInAttempts(config: AppConfig, cache: AuthKeyValueCache, namespace = "") {
+  const attemptKey = (tx: string) => "om:auth:attempt:" + namespace + sha256Hex(tx);
   const {
     OIDC_INTENT_COOKIE_NAME,
     OIDC_TX_COOKIE_NAME,

@@ -482,6 +482,7 @@ export function createStudioSystemRoutes(
   for (const route of [httpPaths.legacyRuntimeConfig, httpPaths.runtimeConfig]) {
     app.get(route, async (c) => {
       const projectId = c.req.query("projectId");
+      const serviceBase = c.get("mergedSite")?.serviceBase ?? deps.serviceBase;
       return c.json({
         isHyperframes: true,
         version: studioVersion,
@@ -489,7 +490,7 @@ export function createStudioSystemRoutes(
         diskless: true,
         multiProject: true,
         projectDir: projectId ? `/virtual/${projectId}` : "/virtual",
-        ...(deps.serviceBase && { serviceBase: deps.serviceBase }),
+        ...(serviceBase && { serviceBase }),
         previewOrigin,
         gamePlayOrigin: deps.gamePlayOrigin ?? null,
       });
