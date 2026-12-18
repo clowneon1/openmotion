@@ -1,5 +1,6 @@
 import { useContext, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import type { ExploreCommunity } from "../../../../shared/studio-catalog";
+import { useSiteSidebar } from "../../utils/motionDom";
 import { StandaloneSlotsContext } from "../StandaloneSlotsContext";
 import { useWorkspaceChrome } from "../runtime/WorkspaceChromeContext";
 import { useDesktopChrome } from "@/shell/host";
@@ -11,7 +12,23 @@ import { WorkspaceSearch } from "./WorkspaceSearch";
 import { WorkspaceHeaderBrand } from "./WorkspaceHeaderBrand";
 import type { SettingsSection } from "./workspacePageRouting";
 
-export function ApplicationHeader({
+type ApplicationHeaderProps = CreativeNavigationProps & {
+  onSkill: (id: string) => void;
+  atExploreHome: boolean;
+  shellSlots: boolean;
+  portalContainer?: RefObject<HTMLDivElement | null>;
+  settings: SettingsSection | null;
+  openSettings: (section: SettingsSection) => void;
+  onBrandKit?: () => void;
+  openAsset: (assetId: string, version: string) => void;
+  onCommunity: (community: ExploreCommunity) => void;
+};
+
+export function ApplicationHeader(props: ApplicationHeaderProps) {
+  return useSiteSidebar() ? null : <WorkspaceHeader {...props} />;
+}
+
+function WorkspaceHeader({
   portalContainer,
   shellSlots,
   settings,
@@ -22,17 +39,7 @@ export function ApplicationHeader({
   openSettings,
   onBrandKit,
   ...navigation
-}: CreativeNavigationProps & {
-  onSkill: (id: string) => void;
-  atExploreHome: boolean;
-  shellSlots: boolean;
-  portalContainer?: RefObject<HTMLDivElement | null>;
-  settings: SettingsSection | null;
-  openSettings: (section: SettingsSection) => void;
-  onBrandKit?: () => void;
-  openAsset: (assetId: string, version: string) => void;
-  onCommunity: (community: ExploreCommunity) => void;
-}) {
+}: ApplicationHeaderProps) {
   const { openAssets, openHome } = useWorkspaceChrome();
   const header = useRef<HTMLElement>(null);
   const { headerBrand: HeaderBrand, headerActions: HeaderActions } =
