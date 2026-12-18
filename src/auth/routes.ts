@@ -65,6 +65,7 @@ import {
   type OAuth21Config,
 } from "./oauth21.ts";
 import { createBrowserFlows, mountBrowserHostGuards } from "./browser-flows.ts";
+import { describeRedirectHosts } from "./redirect-hosts.ts";
 import { createPat, listPats, revokePat } from "./pat.ts";
 import {
   authCookies,
@@ -144,16 +145,6 @@ function parseBasicClientAuth(
 export interface AuthRoutesDeps extends AuthMiddlewareDeps {
   oauth21?: OAuth21Config;
   cloudTracking?: CloudTrackingHandle;
-}
-
-/** Redirect hosts (never full URIs) for DCR audit logs; input may be unvalidated request JSON. */
-function describeRedirectHosts(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value
-    .slice(0, 10)
-    .map((uri) =>
-      typeof uri === "string" ? formatRedirectHostLabel(uri).slice(0, 200) : typeof uri,
-    );
 }
 
 /**
