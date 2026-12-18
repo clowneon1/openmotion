@@ -250,7 +250,15 @@ export async function resolveBrowserSession(
   },
 ): Promise<ResolvedBrowserSession | null> {
   if (!rawToken || rawToken.length < 24 || rawToken.length > 256) return null;
-  const tokenHash = sha256Hex(rawToken);
+  return resolveBrowserSessionByHash(store, sha256Hex(rawToken), options);
+}
+
+/** Only for server-side lookups. A token hash is never a browser credential. */
+export async function resolveBrowserSessionByHash(
+  store: AuthStore,
+  tokenHash: string,
+  options: Parameters<typeof resolveBrowserSession>[2],
+): Promise<ResolvedBrowserSession | null> {
   const cacheKey = sessionCacheKey(tokenHash);
 
   // Enforce One Tap logout revocation even if /auth/logout completed after
@@ -282,7 +290,8 @@ export async function resolveBrowserSession(
   }
 
   let sessionMeta: CachedSessionPayload | null = null;
-  if (options.cache) {
+  // An old cache hit can race a sibling logout on another API replica.
+  if (options.cache && !store.sessionLineageEnabled) {
     const cached = await options.cache.get(cacheKey);
     if (cached) {
       try {
@@ -308,7 +317,7 @@ export async function resolveBrowserSession(
       csrfTokenHash: row.csrfTokenHash,
       expiresAtMs: row.expiresAt.getTime(),
     };
-    if (options.cache) {
+    if (options.cache && !store.sessionLineageEnabled) {
       const remainingSec = Math.floor((sessionMeta.expiresAtMs - Date.now()) / 1000);
       if (remainingSec > 0) {
         await options.cache.set(
@@ -318,7 +327,12 @@ export async function resolveBrowserSession(
         );
       }
     }
-    void store.touchSession(row.id).catch(() => {});
+    if (
+      !store.sessionLineageEnabled ||
+      Date.now() - row.lastSeenAt.getTime() >= SESSION_CACHE_TTL_SEC * 1000
+    ) {
+      void store.touchSession(row.id).catch(() => {});
+    }
   }
 
   let targetWorkspaceId = sessionMeta.workspaceId;

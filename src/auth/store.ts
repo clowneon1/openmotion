@@ -1,3 +1,4 @@
+import { copyPgSession, revokePgLineage, type SessionCopy } from "./session-lineage.ts";
 export { assertSafeReturnTo } from "./return-to.ts";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { and, desc, eq, gt, isNull, lt, notExists, or, sql } from "drizzle-orm";
@@ -131,6 +132,7 @@ export interface MembershipResolution {
 }
 
 export interface AuthSessionRecord {
+  lineageRoot: string | null;
   id: string;
   userId: string;
   workspaceId: string;
@@ -257,6 +259,8 @@ export interface AuthStore {
   ): Promise<WorkspaceDefaultModels>;
 
   // Browser sessions (PG authoritative)
+  sessionLineageEnabled?: boolean;
+  copySession(input: SessionCopy): Promise<AuthSessionRecord | null>;
   createSession(input: {
     userId: string;
     workspaceId: string;
@@ -360,11 +364,13 @@ export interface AuthStore {
 // ---------------------------------------------------------------------------
 
 export interface AuthKeyValueCache {
+  /** Copy a live, expiring value without extending its absolute expiry. */
+  copyExpiring?(source: string, destination: string): Promise<void>;
   get(key: string): Promise<string | null>;
   set(key: string, value: string, ttlSec: number): Promise<void>;
   del(key: string): Promise<void>;
   /** Atomically read and delete a key (e.g. Redis GETDEL) for single-use tokens. */
-  getdel?(key: string): Promise<string | null>;
+  getdel?(key: string, requireAtomic?: boolean): Promise<string | null>;
 }
 
 export class InMemoryAuthCache implements AuthKeyValueCache {
@@ -386,6 +392,11 @@ export class InMemoryAuthCache implements AuthKeyValueCache {
 
   async del(key: string): Promise<void> {
     this.store.delete(key);
+  }
+
+  async copyExpiring(source: string, destination: string) {
+    const entry = this.store.get(source);
+    if (entry && entry.expiresAt > Date.now()) this.store.set(destination, { ...entry });
   }
 
   async getdel(key: string): Promise<string | null> {
@@ -638,7 +649,28 @@ export class InMemoryAuthStore implements AuthStore {
     return ws.defaultModels;
   }
 
+  sessionLineageEnabled?: boolean;
+
+  async copySession(input: SessionCopy) {
+    const source = this.sessions.get(input.sourceId);
+    if (
+      !this.sessionLineageEnabled ||
+      !source ||
+      source.revokedAt ||
+      source.expiresAt.getTime() <= Date.now() ||
+      source.userId !== input.userId ||
+      source.workspaceId !== input.workspaceId
+    )
+      return null;
+    return this.createSession({
+      ...input,
+      expiresAt: source.expiresAt,
+      lineageRoot: source.lineageRoot ?? source.id,
+    });
+  }
+
   async createSession(input: {
+    lineageRoot?: string;
     userId: string;
     workspaceId: string;
     tokenHash: string;
@@ -647,6 +679,7 @@ export class InMemoryAuthStore implements AuthStore {
   }): Promise<AuthSessionRecord> {
     const now = new Date();
     const record: AuthSessionRecord = {
+      lineageRoot: input.lineageRoot ?? null,
       id: randomUUID(),
       userId: input.userId,
       workspaceId: input.workspaceId,
@@ -688,14 +721,21 @@ export class InMemoryAuthStore implements AuthStore {
     const s = this.sessions.get(sessionId);
     if (!s || s.revokedAt) return false;
     s.revokedAt = new Date();
+    if (this.sessionLineageEnabled) {
+      const root = s.lineageRoot ?? s.id;
+      for (const row of this.sessions.values()) {
+        if (row.userId === s.userId && (row.lineageRoot ?? row.id) === root && !row.revokedAt) {
+          row.revokedAt = s.revokedAt;
+        }
+      }
+    }
     return true;
   }
 
   async revokeSessionByTokenHash(tokenHash: string): Promise<boolean> {
     for (const s of this.sessions.values()) {
       if (s.tokenHash === tokenHash && !s.revokedAt) {
-        s.revokedAt = new Date();
-        return true;
+        return this.revokeSessionById(s.id);
       }
     }
     return false;
@@ -1039,7 +1079,15 @@ export function createRedisAuthCache(redis: {
     async del(key: string) {
       await redis.del(key);
     },
-    async getdel(key: string) {
+    async copyExpiring(source, destination) {
+      await redis.eval?.(
+        "if redis.call('PTTL', KEYS[1]) > 0 then return redis.call('COPY', KEYS[1], KEYS[2]) end; return 0",
+        2,
+        source,
+        destination,
+      );
+    },
+    async getdel(key: string, requireAtomic = false) {
       if (typeof redis.getdel === "function") {
         return redis.getdel(key);
       }
@@ -1051,6 +1099,7 @@ export function createRedisAuthCache(redis: {
         );
         return typeof res === "string" ? res : null;
       }
+      if (requireAtomic) return null;
       const value = await redis.get(key);
       if (value === null) return null;
       await redis.del(key);
@@ -1373,6 +1422,10 @@ export function createPgAuthStore(db: Database): AuthStore {
       return updated.defaultModels;
     },
 
+    async copySession(input) {
+      return this.sessionLineageEnabled ? copyPgSession(db, input) : null;
+    },
+
     async createSession(input) {
       const [row] = await db
         .insert(authSessions)
@@ -1422,6 +1475,7 @@ export function createPgAuthStore(db: Database): AuthStore {
     },
 
     async revokeSessionById(sessionId) {
+      if (this.sessionLineageEnabled) return revokePgLineage(db, eq(authSessions.id, sessionId));
       const rows = await db
         .update(authSessions)
         .set(asUpdate(authSessions, { revokedAt: sql`now()` }))
@@ -1431,6 +1485,8 @@ export function createPgAuthStore(db: Database): AuthStore {
     },
 
     async revokeSessionByTokenHash(tokenHash) {
+      if (this.sessionLineageEnabled)
+        return revokePgLineage(db, eq(authSessions.tokenHash, tokenHash));
       const rows = await db
         .update(authSessions)
         .set(asUpdate(authSessions, { revokedAt: sql`now()` }))

@@ -43,6 +43,13 @@
       "when": 1795435600000,
       "tag": "0005_async_text_checkpoints",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1795435700000,
+      "tag": "0006_session_lineage",
+      "breakpoints": true
     }
   ]
 }

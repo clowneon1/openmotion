@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  type AnyPgColumn,
   boolean,
   char,
   check,
@@ -75,6 +76,9 @@ export const workspaceMembers = pgTable(
 export const authSessions = pgTable(
   "auth_sessions",
   {
+    lineageRoot: uuid("lineage_root").references((): AnyPgColumn => authSessions.id, {
+      onDelete: "cascade",
+    }),
     id: uuid("id").defaultRandom().primaryKey(),
     userId: uuid("user_id")
       .notNull()
@@ -90,6 +94,9 @@ export const authSessions = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
+    index("idx_auth_sessions_lineage")
+      .on(t.lineageRoot)
+      .where(sql`${t.lineageRoot} IS NOT NULL`),
     index("idx_auth_sessions_user").on(t.userId),
     index("idx_auth_sessions_expires")
       .on(t.expiresAt)
