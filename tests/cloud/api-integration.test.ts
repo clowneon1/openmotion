@@ -1596,6 +1596,30 @@ describe('Cloud API Entrypoint — Auth Isolation & First-Access Welcome Bootstr
     }
   });
 
+  it('requires authentication for the account resolution cap', async () => {
+    const { app } = createApiFixture({ config: { AUTH_MODE: 'oidc' } });
+    const res = await app.request('/motion-api/account/resolution-cap?modelId=gpt-image-2');
+    assert.equal(res.status, 401);
+    assert.equal((await res.json() as { code: string }).code, 'UNAUTHORIZED');
+  });
+
+  it('returns an uncached null resolution cap with or without a model ID', async (t) => {
+    const { app, authStore, gateway } = createApiFixture({ config: { AUTH_MODE: 'oidc' } });
+    const billing = t.mock.method(gateway, 'getBillingSummary');
+    const { user, workspace } = authStore.seedWorkspace({ role: 'owner' });
+    const session = await createBrowserSession(authStore, { userId: user.id, workspaceId: workspace.id });
+
+    for (const query of ['', '?modelId=gpt-image-2']) {
+      const res = await app.request(`/motion-api/account/resolution-cap${query}`, {
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${session.token}` },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('Cache-Control'), 'no-store');
+      assert.deepEqual(await res.json(), { cap: null });
+    }
+    assert.equal(billing.mock.callCount(), 0);
+  });
+
   it('enforces AUTH_MODE=oidc on protected APIs, rejects browser cookie on /mcp, and accepts PAT Bearer', async () => {
     const fixture = createApiFixture({ config: { AUTH_MODE: 'oidc' } });
     const { app, authStore, pgClient } = fixture;

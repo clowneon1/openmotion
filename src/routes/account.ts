@@ -96,6 +96,13 @@ export function createAccountRoutes(deps: AccountRoutesDeps): Hono<AuthEnv> {
     }
   });
 
+  app.get('/resolution-cap', (c) => {
+    getAuthContext(c);
+    // The mounted asset composer treats null as no resolution cap for any model.
+    c.header('Cache-Control', 'no-store');
+    return c.json({ cap: null });
+  });
+
   app.get('/workspaces', async (c) => {
     const auth = getAuthContext(c);
     const workspaces = await deps.authStore.listUserWorkspaces(auth.userId);
