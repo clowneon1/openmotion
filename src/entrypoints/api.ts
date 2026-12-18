@@ -151,7 +151,9 @@ import {
   createRedisClient,
 } from "../infra/redis.ts";
 import { ShutdownCoordinator } from "../infra/shutdown.ts";
-import { StorageService, resolveCorsAllowedOrigins } from "../infra/storage.ts";
+import { StorageService } from "../infra/storage.ts";
+import { previewParent, resolveApiCorsAllowedOrigins, serviceOrigin } from "./merged-site.ts";
+export { resolveApiCorsAllowedOrigins };
 import {
   CloudImportAssetsService,
   InMemoryMcpSessionStore,
@@ -210,20 +212,6 @@ const PREVIEW_PROJECT_PATH_RE = /^\/api\/projects\/([^/]+)\/preview(?:\/.*)?$/;
 const PREVIEW_GAME_PLAY_PATH_RE = /^\/(?:motion-api|api)\/games\/([^/]+)\/play(?:\/.*)?$/;
 const LEGACY_STATIC_GAME_PLAY_PATH_RE = /^\/games\/([^/]+)(?:\/.*)?$/;
 const PREVIEW_FONT_VIEWER_ID = "00000000-0000-4000-8000-000000000000";
-
-export function resolveApiCorsAllowedOrigins(
-  config: Pick<
-    AppConfig,
-    "APP_PUBLIC_ORIGIN" | "PREVIEW_PUBLIC_ORIGIN" | "MOTION_MERGED_SITE_ORIGIN"
-  >,
-): string[] {
-  return resolveCorsAllowedOrigins(
-    config.APP_PUBLIC_ORIGIN,
-    [config.PREVIEW_PUBLIC_ORIGIN, config.MOTION_MERGED_SITE_ORIGIN].filter(
-      (value): value is string => Boolean(value),
-    ),
-  );
-}
 
 function normalizeCspOrigin(raw: string | null | undefined): string | null {
   const trimmed = raw?.trim();
@@ -2974,19 +2962,9 @@ export function createApiApp(deps: CreateApiAppDeps): {
         );
       }
 
-      // The isolated host receives no gateway marker or session cookies. Only a signed
-      // document grant can select the merged Studio as its parent.
-      if (signed?.studioOrigin) {
-        if (
-          signed.studioOrigin !== config.MOTION_MERGED_SITE_ORIGIN ||
-          !config.MOTION_MERGED_SITE_AUTH_PREFIX
-        )
-          return rejectIsolated("Unknown preview parent.");
-        c.set("mergedSite", {
-          origin: signed.studioOrigin,
-          serviceBase: config.MOTION_MERGED_SITE_AUTH_PREFIX,
-        });
-      }
+      const parent = previewParent(config, signed?.studioOrigin);
+      if (parent === null) return rejectIsolated("Unknown preview parent.");
+      if (parent) c.set("mergedSite", parent);
       c.set(
         "previewAssetBase",
         previewAssetBase(previewOriginUrl.origin, projectId, signed?.assetLease ?? credential),
@@ -3875,12 +3853,8 @@ export function createApiApp(deps: CreateApiAppDeps): {
       previewTokenSecret,
     );
     const previewOrigin = previewOriginUrl ? previewOriginUrl.origin : null;
-    const site = c.get("mergedSite");
-    const targetOrigin =
-      previewOrigin ??
-      (site
-        ? site.origin + site.serviceBase
-        : appOriginUrl.origin + config.MOTION_PUBLIC_BASE_PATH);
+    const fallbackOrigin = appOriginUrl.origin + config.MOTION_PUBLIC_BASE_PATH;
+    const targetOrigin = previewOrigin ?? serviceOrigin(c.get("mergedSite"), fallbackOrigin);
     const previewUrl = `${targetOrigin}/api/projects/${encodeURIComponent(projectId)}/preview?${PREVIEW_TOKEN_QUERY_PARAM}=${encodeURIComponent(signed.token)}`;
 
     c.header("Cache-Control", "no-store");
