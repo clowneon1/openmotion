@@ -4,7 +4,11 @@ import { buildCloudIntegrationInfo } from "../../shared/integration.ts";
 import { cloudPhase1Tools } from "../../shared/phase1-tools.ts";
 import { isUuid } from "../../shared/project-validation.ts";
 import { VERSION } from "../../shared/version.ts";
-import { amrIdentityCacheKey } from "../auth/amr-identity.ts";
+import {
+  type AmrIdentityClient,
+  amrIdentityCacheKey,
+  isAmrOneTapError,
+} from "../auth/amr-identity.ts";
 import { getAuthContext, type AuthEnv } from "../auth/middleware.ts";
 import { buildOAuth21Config } from "../auth/oauth21.ts";
 import { sessionCacheKey } from "../auth/session.ts";
@@ -20,9 +24,46 @@ import { modelCatalogCacheKey } from "../services/opendesign-adapter.ts";
 export interface AccountRoutesDeps {
   config: AppConfig;
   authStore: AuthStore;
+  amrIdentity?: AmrIdentityClient;
   gateway: PlatformModelGateway;
   cache?: AuthKeyValueCache;
   upgradeHandoffEnabled?: boolean;
+}
+
+const billingNavigationKeys = new Set([
+  "game",
+  "id",
+  "project",
+  "task",
+  "chat",
+  "model",
+  "template",
+  "view",
+  "section",
+  "tab",
+  "scene",
+  "skill",
+  "mode",
+]);
+
+// Check the raw path before URL normalization. AMR authorizes the exact
+// navigation parameters and checks the origin again when resolving the context.
+function validMotionBillingReturn(origin: string, raw: string): boolean {
+  if (raw.length > 512 || !origin.startsWith("https://") || !raw.startsWith(origin + "/"))
+    return false;
+  const path = raw.slice(origin.length);
+  if (/[^A-Za-z0-9_.?=&/-]/.test(path)) return false;
+  const match =
+    /^\/studio\/motion(?:\/editor\/([A-Za-z0-9_.-]+))?\/?(?:\?[A-Za-z]+=[A-Za-z0-9_.-]+(?:&[A-Za-z]+=[A-Za-z0-9_.-]+)*)?$/.exec(
+      path,
+    );
+  if (!match || match[1] === "." || match[1] === "..") return false;
+  const params = new URL(raw).searchParams;
+  for (const [key, value] of params) {
+    if (params.getAll(key).length !== 1 || value === "." || value === "..") return false;
+    if (key === "billingReturn" ? value !== "1" : !billingNavigationKeys.has(key)) return false;
+  }
+  return true;
 }
 
 /**
@@ -98,6 +139,83 @@ export function createAccountRoutes(deps: AccountRoutesDeps): Hono<AuthEnv> {
         return c.json(error.toJSON(), error.status as 400 | 401 | 403 | 404 | 500);
       }
       throw error;
+    }
+  });
+
+  app.post("/billing-context", async (c) => {
+    c.header("Cache-Control", "private, no-store");
+    const auth = getAuthContext(c);
+    const site = c.get("mergedSite");
+    const hash = c.get("sessionTokenHash");
+    if (
+      !site ||
+      !hash ||
+      auth.authMode !== "oidc" ||
+      auth.authMethod !== "session_cookie" ||
+      !auth.sessionId ||
+      c.req.raw.headers.has("authorization")
+    )
+      return c.json({ code: "FORBIDDEN" }, 403);
+
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+    const { expectedAppUserId, expectedWorkspaceId, billingReturnTo } = body ?? {};
+    if (
+      !body ||
+      Object.keys(body).length !== 3 ||
+      !/^application\/json(?:\s*;|$)/i.test(c.req.header("content-type") ?? "") ||
+      typeof expectedAppUserId !== "string" ||
+      !/^\S{1,128}$/.test(expectedAppUserId) ||
+      typeof expectedWorkspaceId !== "string" ||
+      !isUuid(expectedWorkspaceId) ||
+      typeof billingReturnTo !== "string" ||
+      !validMotionBillingReturn(site.origin, billingReturnTo)
+    )
+      return c.json({ code: "INVALID_ARGUMENT" }, 400);
+
+    const { authUserId, appUserId, workspaceId, externalWorkspaceId } = auth;
+    if (!appUserId || !authUserId || !externalWorkspaceId || auth.amrWorkspaceRole !== "owner")
+      return c.json({ code: "FORBIDDEN" }, 403);
+    // A cached session may still describe the previous workspace. Read the
+    // active session and local mapping again before returning a usable context.
+    const stillActive = async () => {
+      const session = await deps.authStore.findActiveSessionByTokenHash(hash);
+      if (
+        !session ||
+        session.id !== auth.sessionId ||
+        session.userId !== auth.userId ||
+        session.workspaceId !== workspaceId
+      )
+        return false;
+      const member = await deps.authStore.findMembership(workspaceId, auth.userId);
+      return (
+        member?.user.oidcSub === authUserId &&
+        member.user.appUserId === appUserId &&
+        member.workspace.externalWorkspaceId === externalWorkspaceId
+      );
+    };
+    if (
+      expectedAppUserId !== appUserId ||
+      expectedWorkspaceId !== workspaceId ||
+      !(await stillActive())
+    )
+      return c.json({ code: "IDENTITY_CONFLICT" }, 409);
+    if (!deps.amrIdentity) return c.json({ code: "BILLING_UNAVAILABLE" }, 503);
+    try {
+      const billingReturnContext = await deps.amrIdentity.createBillingContext({
+        authUserId,
+        appUserId,
+        workspaceId: externalWorkspaceId,
+        billingReturnTo,
+      });
+      if (!(await stillActive())) return c.json({ code: "IDENTITY_CONFLICT" }, 409);
+      return c.json({ appUserId, workspaceId, externalWorkspaceId, billingReturnContext });
+    } catch (error) {
+      if (isAmrOneTapError(error)) {
+        if (error.status === 400) return c.json({ code: "INVALID_ARGUMENT" }, 400);
+        if (error.status === 403) return c.json({ code: "FORBIDDEN" }, 403);
+        if (error.status === 409) return c.json({ code: "IDENTITY_CONFLICT" }, 409);
+      }
+      return c.json({ code: "BILLING_UNAVAILABLE" }, 503);
     }
   });
 

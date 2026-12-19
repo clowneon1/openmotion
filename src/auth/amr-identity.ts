@@ -467,7 +467,7 @@ export class AmrIdentityClient {
   private async postOneTapJson(
     path: string,
     payload: unknown,
-    stage: "challenge" | "exchange" | "handoff_ticket",
+    stage: "challenge" | "exchange" | "handoff_ticket" | "billing_context",
     validate: (raw: Record<string, unknown>) => AmrOneTapError | undefined,
   ): Promise<Record<string, unknown>> {
     const startedAt = performance.now();
@@ -489,6 +489,7 @@ export class AmrIdentityClient {
       try {
         response = await this.fetcher(`${this.oneTapApiUrl}${path}`, {
           method: "POST",
+          ...(stage === "billing_context" && { redirect: "error" as const }),
           headers: {
             "x-internal-token": this.oneTapInternalToken,
             "content-type": "application/json",
@@ -606,6 +607,29 @@ export class AmrIdentityClient {
       if (reason) this.logger.warn("AMR One Tap request result", fields);
       else this.logger.info?.("AMR One Tap request result", fields);
     }
+  }
+
+  async createBillingContext(input: {
+    authUserId: string;
+    appUserId: string;
+    workspaceId: string;
+    billingReturnTo: string;
+  }): Promise<string> {
+    const raw = await this.postOneTapJson(
+      "/api/internal/auth/billing-context",
+      input,
+      "billing_context",
+      (body) =>
+        typeof body.appUserId !== "string" ||
+        typeof body.workspaceId !== "string" ||
+        typeof body.billingReturnContext !== "string" ||
+        !/^studio_v1_[A-Za-z0-9_-]{1,2038}$/.test(body.billingReturnContext)
+          ? new AmrOneTapError(503, "AUTH_UNAVAILABLE", "Invalid billing context response.")
+          : body.appUserId !== input.appUserId || body.workspaceId !== input.workspaceId
+            ? new AmrOneTapError(409, "IDENTITY_CONFLICT", "Billing identity changed.")
+            : undefined,
+    );
+    return raw.billingReturnContext as string;
   }
 
   async requestOneTapChallenge(
