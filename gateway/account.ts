@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, copyFile, lstat, mkdir, readFile, rename, rm, stat } from 'node:fs/promises';
+import { chmod, copyFile, link, lstat, mkdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -9,7 +9,7 @@ import type { GenerationJob, Model } from '../shared/gateway.ts';
 import { validField, type EventFields } from '../tracking/core.ts';
 import { accountErrorKinds, accountStages, type omEvents } from '../tracking/events.ts';
 import { readSettings, writeSettings } from './settings-storage.ts';
-import { planMediaEntitlement } from './account-media.ts';
+import { normalizePlan, planMediaEntitlement, shouldRefreshCatalogForBilling, type CatalogSnapshot } from './account-media.ts';
 import { registeredProvider } from '../shared/provider-registry.ts';
 import { defaultVideoAudioEnabled, resolveGenerationParameters } from '../shared/generation-options.ts';
 import { apiJson, ProviderError, retryRead, type Fetcher } from './network.ts';
@@ -140,6 +140,7 @@ function failureCode(attempt: AccountAttempt, cancelled: boolean): AccountErrorC
 }
 
 const productionApi = 'https://amr-api.open-design.ai';
+const accountFiles = ['session.json', 'models.json', 'catalog-snapshot.json'];
 /** The account media catalogue does not list these audio models yet, though `audio speech` and `audio music` accept them. */
 const builtinAccountAudioModels: readonly DirectoryModel[] = [
   { id: 'account:elevenlabs-v3', provider: 'account', modelId: 'elevenlabs-v3', label: 'ElevenLabs Voice', kind: 'audio', enabled: true, source: 'builtin', mode: 'text-to-speech' },
@@ -224,7 +225,7 @@ export class OpenDesignAccount {
         if (!shared && (!session || workspace.mtimeMs > session.mtimeMs) && hasCredentials(profile)) {
           await this.moveLegacyAccount(own, legacy);
         }
-        for (const file of [legacy, path.join(own, 'session.json'), path.join(own, 'models.json')]) await rm(file, { force: true });
+        for (const file of [legacy, ...accountFiles.map(name => path.join(own, name))]) await rm(file, { force: true });
       });
     })().catch(error => { (this.options.log ?? console.error)('OpenDesign account could not be moved to the shared directory: ' + (error as Error).message); });
   }
@@ -234,39 +235,41 @@ export class OpenDesignAccount {
    */
   private async moveLegacyAccount(own: string, legacy: string) {
     await mkdir(this.home, { recursive: true, mode: 0o700 });
-    const suffix = '.' + randomUUID() + '.tmp';
-    const plan = [
-      { source: path.join(own, 'session.json'), target: path.join(this.root, 'session.json'), optional: true },
-      { source: path.join(own, 'models.json'), target: path.join(this.root, 'models.json'), optional: true },
+    await this.publishAccountFiles([
+      ...accountFiles.map(name => ({ source: path.join(own, name), target: path.join(this.root, name), optional: true })),
       { source: legacy, target: path.join(this.home, 'config.json'), optional: false },
-    ];
+    ]);
+  }
+  /** Stage the whole set, then atomically replace each file in order, rolling back on failure. */
+  private async publishAccountFiles(plan: Array<{ target: string } & (
+    { source: string; optional: boolean } | { value: DirectoryModel[] | CatalogSnapshot }
+  )>) {
+    const suffix = '.' + randomUUID() + '.tmp';
     const staged: Array<{ temp: string; target: string; backup?: string }> = [];
     const committed: Array<{ target: string; backup?: string }> = [];
     try {
       for (const entry of plan) {
         const temp = entry.target + suffix;
-        try { await copyFile(entry.source, temp); }
-        catch (error) {
+        try {
+          if ('source' in entry) await copyFile(entry.source, temp);
+          else await writeSettings(temp, entry.value);
+        } catch (error) {
           await rm(temp, { force: true }).catch(() => {});
-          if (entry.optional && (error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+          if ('source' in entry && entry.optional && (error as NodeJS.ErrnoException).code === 'ENOENT') continue;
           throw error;
         }
         staged.push({ temp, target: entry.target });
         await chmod(temp, 0o600);
       }
-      // The session and catalogue go first, so a reader that finds the credentials also finds their session.
+      // Keep the previous files readable until replacement. Publish credentials or the snapshot last.
       for (const item of staged) {
         const backup = item.target + '.bak' + suffix;
-        const backedUp = await rename(item.target, backup).then(() => true, (error: NodeJS.ErrnoException) => {
+        const backedUp = await link(item.target, backup).then(() => true, (error: NodeJS.ErrnoException) => {
           if (error.code === 'ENOENT') return false;
           throw error;
         });
         if (backedUp) item.backup = backup;
-        try { await rename(item.temp, item.target); }
-        catch (error) {
-          if (backedUp) await rename(backup, item.target).catch(() => {});
-          throw error;
-        }
+        await rename(item.temp, item.target);
         committed.push({ target: item.target, backup: item.backup });
       }
     } catch (error) {
@@ -329,8 +332,19 @@ export class OpenDesignAccount {
     catch { /* Telemetry never affects sign-in. */ }
   }
   private commit(generation: number, task: () => Promise<void>) {
-    this.stateWrites = this.stateWrites.catch(() => {}).then(async () => { if (generation === this.generation) await task(); });
+    // Other workspaces share these files. Serialize their writes with each other and with adoption.
+    this.stateWrites = this.stateWrites.catch(() => {}).then(() => withProcessLock(path.join(this.root, 'adopt.lock'), async () => {
+      if (generation === this.generation) await task();
+    }));
     return this.stateWrites;
+  }
+  private clearSession(generation: number) {
+    return this.commit(generation, async () => {
+      await writeSettings(path.join(this.root, 'session.json'), {});
+      await writeSettings(path.join(this.root, 'models.json'), []);
+      await rm(path.join(this.root, 'catalog-snapshot.json'), { force: true });
+      this.cachedModels = []; this.cachedIdentity = undefined;
+    });
   }
   private explicitBinary() { return this.options.binary || process.env.OPENMOTION_ACCOUNT_CLI; }
   private async resolveRuntime(install = false) {
@@ -361,9 +375,10 @@ export class OpenDesignAccount {
     const file = await this.credentials(), profile = file.profiles?.prod;
     // Undelivered revocations are retried once after startup and on every refresh.
     if (file.pendingRevocations?.length && (refresh || !this.revocationChecked)) this.retryRevocations();
-    const signedIn = signedInProfile(profile) && Boolean(await this.identity());
-    if (refresh && signedIn && !this.connecting) {
-      await this.readBilling(generation, profile!);
+    const identity = signedInProfile(profile) ? await this.identity() : undefined;
+    const signedIn = Boolean(identity);
+    if (refresh && identity && !this.connecting) {
+      await this.readBilling(generation, profile!, identity);
       await this.billingModelRefresh;
     }
     if (generation !== this.generation) return this.summary();
@@ -398,24 +413,34 @@ export class OpenDesignAccount {
     }
     return data;
   }
-  private async readBilling(generation: number, profile: Profile) {
+  private async catalogState(identity: string) {
+    // Distinguish an absent snapshot from a present but unreadable one, even without models.json.
+    const snapshot = await readSettings<CatalogSnapshot | undefined>(path.join(this.root, 'catalog-snapshot.json'), undefined).catch(() => null);
+    const hasCatalog = this.cachedModels.length > 0 || snapshot !== undefined ||
+      await stat(path.join(this.root, 'models.json')).then(() => true, () => false);
+    return { identity, snapshot, hasCatalog };
+  }
+  private async readBilling(generation: number, profile: Profile, catalogIdentity?: string) {
     if (generation !== this.generation) return;
     const requestId = ++this.billingRequestId;
     const isCurrent = () => generation === this.generation && requestId === this.billingRequestId;
     try {
       const data = await this.billingSummary(profile);
       if (!isCurrent()) return;
+      // Sign-in owns its initial sync. Only reconcile an existing session's catalogue here.
+      const catalog = catalogIdentity ? await this.catalogState(catalogIdentity) : undefined;
+      if (!isCurrent()) return;
       // The account service leaves the tier empty for accounts without a subscription.
       const tier = typeof data.membershipTier === 'string' ? data.membershipTier.trim() : '';
       const balance = typeof data.totalAvailableCreditsUsd === 'string' ? data.totalAvailableCreditsUsd
         : typeof data.balanceUsd === 'string' ? data.balanceUsd : null;
       const plan = tier || 'free';
-      // A plan read for another key (another workspace signed in again) is not an upgrade of this one.
-      const previous = this.billing?.keyId === profile.controlKeyId ? this.billing?.plan : undefined;
-      const upgraded = planMediaEntitlement(previous) === 'not-included' && planMediaEntitlement(plan) === 'included';
+      const previous = this.billing;
       this.billing = { plan, balance, keyId: profile.controlKeyId };
       this.billingUnavailable = false; this.billingError = undefined; this.rejectedKeyId = undefined;
-      if (upgraded) {
+      if (catalog && shouldRefreshCatalogForBilling({
+        ...catalog, keyId: profile.controlKeyId, plan, previous, refreshing: Boolean(this.billingModelRefresh),
+      })) {
         const sync = this.models(true).catch(() => {}).finally(() => {
           if (this.billingModelRefresh === sync) this.billingModelRefresh = undefined;
         });
@@ -456,10 +481,7 @@ export class OpenDesignAccount {
   private async authorize(generation: number) {
     await mkdir(this.home, { recursive: true, mode: 0o700 });
     if (generation !== this.generation) return;
-    await this.commit(generation, async () => {
-      await writeSettings(path.join(this.root, 'session.json'), {});
-      await writeSettings(path.join(this.root, 'models.json'), []);
-    });
+    await this.clearSession(generation);
     const binary = await this.prepare().catch(error => {
       throw new SignInFailure('connector_unavailable', error instanceof ConnectorUnavailable ? error : new ConnectorUnavailable('start_failed', error));
     });
@@ -516,6 +538,8 @@ export class OpenDesignAccount {
     if (generation !== this.generation) return;
     this.syncing = true;
     await this.commit(generation, () => writeSettings(path.join(this.root, 'session.json'), { id: randomUUID() }));
+    if (generation !== this.generation) return;
+    await this.readBilling(generation, profile!);
     if (generation !== this.generation) return;
     await this.models(true).catch(() => { this.error = 'Signed in, but the model catalogue could not be synced. Retry in Model providers.'; });
     if (generation !== this.generation) return;
@@ -641,11 +665,7 @@ export class OpenDesignAccount {
     }
     if (connecting) {
       if (this.attempt) this.finish(this.attempt, 'cancelled');
-      await this.commit(generation, async () => {
-        await writeSettings(path.join(this.root, 'session.json'), {});
-        await writeSettings(path.join(this.root, 'models.json'), []);
-        this.cachedModels = [];
-      });
+      await this.clearSession(generation);
     }
     this.connecting = false; this.syncing = false; this.authorizationUrl = undefined; this.userCode = undefined;
     return this.summary();
@@ -657,10 +677,7 @@ export class OpenDesignAccount {
       await this.cancel();
       this.billing = undefined; this.billingModelRefresh = undefined; this.cachedModels = []; this.error = undefined; this.errorCode = undefined; this.connectorProblem = undefined; this.attempt = undefined;
       this.billingUnavailable = false; this.billingError = undefined; this.rejectedKeyId = undefined;
-      await this.commit(this.generation, async () => {
-        await writeSettings(path.join(this.root, 'session.json'), {});
-        await writeSettings(path.join(this.root, 'models.json'), []);
-      });
+      await this.clearSession(this.generation);
       await this.revoking;
       let revocationPending = false;
       try { const result = JSON.parse(await this.run(['logout', '--json'])); revocationPending = result.ok === true && result.revocationPending === true; }
@@ -676,13 +693,17 @@ export class OpenDesignAccount {
   async models(refresh = false): Promise<DirectoryModel[]> {
     const generation = this.generation;
     const identity = await this.identity();
-    if (!(await this.profile())?.runtimeKey || !identity || generation !== this.generation) return [];
+    const profile = await this.profile();
+    if (!profile?.runtimeKey || !identity || generation !== this.generation) return [];
     if (!refresh) {
       // Another workspace may have signed in again since this catalogue was cached.
       const stored = this.cachedModels.length && this.cachedIdentity === identity ? this.cachedModels : await readSettings<DirectoryModel[]>(path.join(this.root, 'models.json'), []);
       return generation === this.generation ? withBuiltinAudio(stored) : [];
     }
     const requestId = ++this.modelRequestId;
+    const keyId = profile.controlKeyId;
+    const plan = this.billing?.keyId === keyId ? normalizePlan(this.billing?.plan) : undefined;
+    const snapshot: CatalogSnapshot = { version: 1, identity, keyId, plan, mediaEntitlement: planMediaEntitlement(plan) };
     const data = JSON.parse(await this.run(['model', 'list', '--all', '--format', 'json']));
     if (data.source !== 'remote' || !Array.isArray(data.data)) throw new Error('OpenDesign model catalogue is unavailable');
     const models: DirectoryModel[] = data.data.filter((row: any) => typeof row.id === 'string' && /^[\w./:-]{1,180}$/.test(row.id)).map((row: any) => ({
@@ -711,8 +732,12 @@ export class OpenDesignAccount {
       // A sync started before the upgrade must not replace the newly entitled catalogue.
       // Nor may a catalogue read before another workspace signed in again replace the new account's.
       if (requestId !== this.modelRequestId || await this.identity() !== identity) return;
-      this.cachedModels = [...new Map(models.map(model => [model.id, model])).values()]; this.cachedIdentity = identity;
-      await writeSettings(path.join(this.root, 'models.json'), this.cachedModels);
+      const catalogue = [...new Map(models.map(model => [model.id, model])).values()];
+      await this.publishAccountFiles([
+        { target: path.join(this.root, 'models.json'), value: catalogue },
+        { target: path.join(this.root, 'catalog-snapshot.json'), value: snapshot },
+      ]);
+      this.cachedModels = catalogue; this.cachedIdentity = identity;
     });
     return generation === this.generation ? withBuiltinAudio(this.cachedModels) : [];
   }
