@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { AmrIdentityClient, createBrowserSession } from "../../src/auth/index.ts";
+import { motionHttpPaths } from "../../src/openapi/paths.ts";
 import { createApiFixture } from "./api-app.fixture.ts";
 
 const origin = "https://studio.example.test";
-const path = "/motion-api/account/billing-context";
+const path = motionHttpPaths.billingContext;
 const billingReturnTo = origin + "/studio/motion/editor/project-1?billingReturn=1";
 const appUserId = "app-alice";
 const externalWorkspaceId = "amr-team";
@@ -131,6 +132,10 @@ it("rejects non-browser, non-owner, stale and unsafe requests before issuance", 
     billingReturnTo + "#fragment",
     origin + "/studio/motion/editor/%2Flogin",
     origin + "/studio/motion/editor/..",
+    origin + "/studio/motion/editor/Login",
+    origin + "/studio/motion/editor/oauth2-handoff",
+    origin + "/studio/motion/?project=AUTH.foo",
+    origin + "/studio/motion/?id=callback_1",
     origin + "/studio/motion/?redirect=https://outside.test",
     null,
   ])
@@ -188,3 +193,38 @@ it("accepts the gateway public Host and drops the result on session revocation",
   };
   assert.equal((await send()).status, 409);
 });
+
+it("marks early session and origin rejections as no-store", async () => {
+  const { post, requests } = await fixture();
+  for (const [extra, status] of [
+    [{ cookie: "" }, 401],
+    [{ origin: "" }, 403],
+    [{ "sec-fetch-site": "cross-site" }, 403],
+    [{ "x-od-public-origin": "https://evil.test" }, 403],
+  ] as const) {
+    const res = await post({}, extra);
+    assert.equal(res.status, status);
+    assert.match(res.headers.get("cache-control") ?? "", /no-store/);
+  }
+  assert.equal(requests.length, 0);
+});
+
+for (const phase of ["before", "after"] as const) {
+  it(`withholds the context when session storage fails ${phase} issuance`, async () => {
+    const { post, requests, authStore } = await fixture();
+    assert.equal((await post()).status, 200); // Warm the browser session cache.
+    requests.length = 0;
+    const read = authStore.findActiveSessionByTokenHash.bind(authStore);
+    let reads = 0;
+    const failAt = phase === "before" ? 1 : 2;
+    authStore.findActiveSessionByTokenHash = async (hash) => {
+      if (++reads === failAt) throw new Error("session store unavailable");
+      return read(hash);
+    };
+    const res = await post();
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), { code: "BILLING_UNAVAILABLE" });
+    assert.match(res.headers.get("cache-control") ?? "", /no-store/);
+    assert.equal(requests.length, failAt - 1);
+  });
+}

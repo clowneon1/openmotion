@@ -22,6 +22,7 @@ import {
   AmrOneTapError,
   isAmrOneTapError,
 } from "./amr-one-tap-contract.ts";
+import { amrHttpPaths } from "../openapi/paths.ts";
 import type { OneTapUpstreamFailureReason } from "../../shared/one-tap-diagnostics.ts";
 import { randomUUID } from "node:crypto";
 import { normalizeDesktopHandoffPlanTier } from "../../shared/desktop-auth-handoff.ts";
@@ -616,7 +617,7 @@ export class AmrIdentityClient {
     billingReturnTo: string;
   }): Promise<string> {
     const raw = await this.postOneTapJson(
-      "/api/internal/auth/billing-context",
+      amrHttpPaths.billingContext,
       input,
       "billing_context",
       (body) =>

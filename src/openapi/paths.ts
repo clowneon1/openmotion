@@ -17,6 +17,7 @@ export const motionHttpPaths = {
   fileSource: PROJECT_SOURCE_ROUTE,
   textEdits: "/api/projects/:id/text-edits",
   orderedTextEdits: "/api/projects/:id/text-edits/batch",
+  billingContext: "/motion-api/account/billing-context",
   assetsMount: "/motion-api/assets",
   assets: "/",
   uploadTicket: "/uploads/tickets",
@@ -32,4 +33,8 @@ export const motionHttpPaths = {
 export const gameHttpPaths = {
   catalog: "/motion-api/games",
   kits: "/api/games/kits",
+} as const;
+
+export const amrHttpPaths = {
+  billingContext: "/api/internal/auth/billing-context",
 } as const;

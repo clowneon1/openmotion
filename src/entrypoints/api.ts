@@ -2761,6 +2761,7 @@ export function createApiApp(deps: CreateApiAppDeps): {
 
   // Cover responses that short-circuit before the auth router (legacy host redirects and isolated hosts).
   app.use("/auth/*", authNoStore);
+  app.use(httpPaths.billingContext, authNoStore);
 
   // -------------------------------------------------------------------------
   // 0a. Legacy Host 301 Redirect Middleware (`APP_REDIRECT_FROM_HOSTS`, e.g. `app.` -> `apps.`)
@@ -3633,9 +3634,6 @@ export function createApiApp(deps: CreateApiAppDeps): {
       authStore,
       gateway,
       cache: authCache,
-      upgradeHandoffEnabled: Boolean(
-        config.AUTH_MODE === "oidc" && authDeps.amrIdentity?.isOneTapConfigured(),
-      ),
     }),
   );
 

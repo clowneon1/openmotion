@@ -27,7 +27,6 @@ export interface AccountRoutesDeps {
   amrIdentity?: AmrIdentityClient;
   gateway: PlatformModelGateway;
   cache?: AuthKeyValueCache;
-  upgradeHandoffEnabled?: boolean;
 }
 
 const billingNavigationKeys = new Set([
@@ -46,6 +45,13 @@ const billingNavigationKeys = new Set([
   "mode",
 ]);
 
+// Keep reserved identifiers aligned with AMR's Studio billing return contract.
+const authSegment =
+  /^(?:auth|api|login|log-in|signin|sign-in|signup|sign-up|logout|log-out|signout|sign-out|oauth2?|oidc|callback|handoff|register|registration|reset-password|forgot-password|verify-email|sso)(?:$|[-_.])/i;
+function validBillingIdentifier(value: string): boolean {
+  return value !== "." && value !== ".." && !authSegment.test(value);
+}
+
 // Check the raw path before URL normalization. AMR authorizes the exact
 // navigation parameters and checks the origin again when resolving the context.
 function validMotionBillingReturn(origin: string, raw: string): boolean {
@@ -57,10 +63,10 @@ function validMotionBillingReturn(origin: string, raw: string): boolean {
     /^\/studio\/motion(?:\/editor\/([A-Za-z0-9_.-]+))?\/?(?:\?[A-Za-z]+=[A-Za-z0-9_.-]+(?:&[A-Za-z]+=[A-Za-z0-9_.-]+)*)?$/.exec(
       path,
     );
-  if (!match || match[1] === "." || match[1] === "..") return false;
+  if (!match || (match[1] && !validBillingIdentifier(match[1]))) return false;
   const params = new URL(raw).searchParams;
   for (const [key, value] of params) {
-    if (params.getAll(key).length !== 1 || value === "." || value === "..") return false;
+    if (params.getAll(key).length !== 1 || !validBillingIdentifier(value)) return false;
     if (key === "billingReturn" ? value !== "1" : !billingNavigationKeys.has(key)) return false;
   }
   return true;
@@ -96,7 +102,9 @@ export function createAccountRoutes(deps: AccountRoutesDeps): Hono<AuthEnv> {
         authenticated: true,
         authMode: auth.authMode,
         authMethod: auth.authMethod,
-        upgradeHandoffEnabled: Boolean(deps.upgradeHandoffEnabled),
+        upgradeHandoffEnabled: Boolean(
+          deps.config.AUTH_MODE === "oidc" && deps.amrIdentity?.isOneTapConfigured(),
+        ),
         consoleUrl,
         user: {
           id: auth.userId,
@@ -143,7 +151,6 @@ export function createAccountRoutes(deps: AccountRoutesDeps): Hono<AuthEnv> {
   });
 
   app.post("/billing-context", async (c) => {
-    c.header("Cache-Control", "private, no-store");
     const auth = getAuthContext(c);
     const site = c.get("mergedSite");
     const hash = c.get("sessionTokenHash");
@@ -157,7 +164,12 @@ export function createAccountRoutes(deps: AccountRoutesDeps): Hono<AuthEnv> {
     )
       return c.json({ code: "FORBIDDEN" }, 403);
 
-    const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+    let body: Record<string, unknown> | null;
+    try {
+      body = await c.req.json<Record<string, unknown>>();
+    } catch {
+      return c.json({ code: "INVALID_ARGUMENT" }, 400);
+    }
     const { expectedAppUserId, expectedWorkspaceId, billingReturnTo } = body ?? {};
     if (
       !body ||
@@ -193,14 +205,14 @@ export function createAccountRoutes(deps: AccountRoutesDeps): Hono<AuthEnv> {
         member.workspace.externalWorkspaceId === externalWorkspaceId
       );
     };
-    if (
-      expectedAppUserId !== appUserId ||
-      expectedWorkspaceId !== workspaceId ||
-      !(await stillActive())
-    )
-      return c.json({ code: "IDENTITY_CONFLICT" }, 409);
-    if (!deps.amrIdentity) return c.json({ code: "BILLING_UNAVAILABLE" }, 503);
     try {
+      if (
+        expectedAppUserId !== appUserId ||
+        expectedWorkspaceId !== workspaceId ||
+        !(await stillActive())
+      )
+        return c.json({ code: "IDENTITY_CONFLICT" }, 409);
+      if (!deps.amrIdentity) return c.json({ code: "BILLING_UNAVAILABLE" }, 503);
       const billingReturnContext = await deps.amrIdentity.createBillingContext({
         authUserId,
         appUserId,
