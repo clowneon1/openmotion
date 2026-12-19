@@ -171,6 +171,56 @@ describe('P1 Infra Config Validation & Safety Latch', () => {
       () => parseConfig(baseDevEnv({ MODEL_GATEWAY_MODE: 'opendesign' })),
       /OPENDESIGN_S2S_API_KEY/,
     );
+    // API pods must NEVER boot with only OPENDESIGN_MEDIA_INTERNAL_TOKEN (would disable AMR identity & billing).
+    assert.throws(
+      () =>
+        parseConfig(
+          baseDevEnv({
+            WORKER_ROLE: 'api',
+            AUTH_MODE: 'oidc',
+            OIDC_ISSUER: 'https://id.open-design.ai',
+            OIDC_CLIENT_ID: 'openmotion-cloud',
+            SESSION_SECRET: '0'.repeat(32),
+            MODEL_GATEWAY_MODE: 'opendesign',
+            OPENDESIGN_MEDIA_INTERNAL_TOKEN: 'media-scoped-token-value',
+          }),
+        ),
+      /OPENDESIGN_INTERNAL_API_TOKEN/,
+    );
+    assert.throws(
+      () =>
+        parseConfig(
+          baseDevEnv({
+            WORKER_ROLE: 'api',
+            MODEL_GATEWAY_MODE: 'opendesign',
+            OPENDESIGN_MEDIA_INTERNAL_TOKEN: 'media-scoped-token-value',
+          }),
+        ),
+      /OPENDESIGN_INTERNAL_API_TOKEN/,
+    );
+    // Scoped media token alone satisfies startup strictly on media worker for least-privilege /api/v1/media/* decoupling.
+    const mediaOnly = parseConfig(
+      baseDevEnv({
+        WORKER_ROLE: 'media',
+        AUTH_MODE: 'oidc',
+        MODEL_GATEWAY_MODE: 'opendesign',
+        OPENDESIGN_MEDIA_INTERNAL_TOKEN: 'media-scoped-token-value',
+      }),
+    );
+    assert.equal(mediaOnly.OPENDESIGN_MEDIA_INTERNAL_TOKEN, 'media-scoped-token-value');
+    assert.equal(mediaOnly.OPENDESIGN_INTERNAL_API_TOKEN, undefined);
+    // Blank OPENDESIGN_MEDIA_INTERNAL_TOKEN is treated as unset.
+    assert.throws(
+      () =>
+        parseConfig(
+          baseDevEnv({
+            WORKER_ROLE: 'media',
+            MODEL_GATEWAY_MODE: 'opendesign',
+            OPENDESIGN_MEDIA_INTERNAL_TOKEN: '   ',
+          }),
+        ),
+      /OPENDESIGN_MEDIA_INTERNAL_TOKEN/,
+    );
     // worker-render must NOT require OPENDESIGN_S2S_API_KEY (secret isolation #11 §5).
     const renderWorker = parseConfig(
       baseDevEnv({ WORKER_ROLE: 'render', MODEL_GATEWAY_MODE: 'opendesign', AUTH_MODE: 'oidc' }),

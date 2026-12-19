@@ -256,17 +256,19 @@ export function createPlatformModelGateway(
     | 'OPENDESIGN_ASR_URL'
     | 'OPENDESIGN_BILLING_SYNC_ENABLED'
   > &
-    Partial<Pick<AppConfig, 'OPENDESIGN_INTERNAL_API_TOKEN'>>,
+    Partial<Pick<AppConfig, 'OPENDESIGN_INTERNAL_API_TOKEN' | 'OPENDESIGN_MEDIA_INTERNAL_TOKEN'>>,
   options: CreateGatewayOptions = {},
 ): PlatformModelGateway {
   if (config.MODEL_GATEWAY_MODE === 'mock') {
     return new MockModelGateway(options.mock);
   }
-  const internalToken = config.OPENDESIGN_INTERNAL_API_TOKEN ?? config.OPENDESIGN_S2S_API_KEY;
-  if (!internalToken) {
+  const internalToken =
+    config.OPENDESIGN_INTERNAL_API_TOKEN?.trim() || config.OPENDESIGN_S2S_API_KEY?.trim() || undefined;
+  const mediaToken = config.OPENDESIGN_MEDIA_INTERNAL_TOKEN?.trim() || internalToken;
+  if (!mediaToken && !internalToken) {
     throw new GatewayError(
       'unauthorized',
-      'MODEL_GATEWAY_MODE=opendesign requires OPENDESIGN_INTERNAL_API_TOKEN (or OPENDESIGN_S2S_API_KEY)',
+      'MODEL_GATEWAY_MODE=opendesign requires OPENDESIGN_MEDIA_INTERNAL_TOKEN, OPENDESIGN_INTERNAL_API_TOKEN, or OPENDESIGN_S2S_API_KEY',
       { status: 500 },
     );
   }
@@ -274,6 +276,7 @@ export function createPlatformModelGateway(
     apiUrl: config.OPENDESIGN_API_URL,
     linkUrl: config.OPENDESIGN_LINK_URL,
     internalToken,
+    mediaToken,
     s2sApiKey: internalToken,
     asrUrl: config.OPENDESIGN_ASR_URL,
     billingSyncEnabled: config.OPENDESIGN_BILLING_SYNC_ENABLED,

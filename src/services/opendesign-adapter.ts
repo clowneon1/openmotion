@@ -57,6 +57,8 @@ export interface OpenDesignGatewayOptions {
   linkUrl: string;
   /** AMR service-to-service internal token sent via `x-internal-token` (NEVER as Authorization: Bearer). */
   internalToken?: string;
+  /** Scoped AMR media token for `/api/v1/media/*` requests sent via `x-internal-token` (falls back to `internalToken` / `s2sApiKey`). */
+  mediaToken?: string;
   /** Legacy alias for `internalToken`; still sent via `x-internal-token`. */
   s2sApiKey?: string;
   asrUrl?: string;
@@ -234,6 +236,7 @@ export class OpenDesignModelGateway implements PlatformModelGateway {
   private readonly apiUrl: string;
   private readonly linkUrl: string;
   private readonly internalToken: string;
+  private readonly mediaToken: string;
   private readonly asrUrl?: string;
   private readonly billingSyncEnabled: boolean;
   private readonly billingSnapshotTimeoutMs: number;
@@ -248,7 +251,8 @@ export class OpenDesignModelGateway implements PlatformModelGateway {
   constructor(options: OpenDesignGatewayOptions) {
     this.apiUrl = options.apiUrl.replace(/\/$/, '');
     this.linkUrl = options.linkUrl.replace(/\/$/, '');
-    this.internalToken = options.internalToken ?? options.s2sApiKey ?? '';
+    this.internalToken = options.internalToken?.trim() || options.s2sApiKey?.trim() || '';
+    this.mediaToken = options.mediaToken?.trim() || this.internalToken;
     this.asrUrl = options.asrUrl?.replace(/\/$/, '');
     this.billingSyncEnabled = options.billingSyncEnabled ?? false;
     this.billingSnapshotTimeoutMs =
@@ -272,13 +276,19 @@ export class OpenDesignModelGateway implements PlatformModelGateway {
    * Builds AMR upstream-trust headers (`x-internal-token` + `x-workspace-*` 4-tuple).
    * CRITICAL: NEVER attach `Authorization: Bearer` — AMR's `createAuthenticateRequest`
    * prioritizes Bearer and routes it into the control-key branch instead of internal trust.
+   *
+   * `tokenScope: 'media'` uses the scoped media token (falling back to `internalToken`) for
+   * `/api/v1/media/*` requests. `tokenScope: 'internal'` strictly uses `internalToken` so a
+   * media-scoped credential is never forwarded to `/api/internal/*`, billing, or link routes.
    */
   private buildHeaders(
     ctx: GatewayCallContext,
     extra: Record<string, string> = {},
+    tokenScope: 'media' | 'internal' = 'media',
   ): Record<string, string> {
+    const token = tokenScope === 'internal' ? this.internalToken : this.mediaToken;
     const headers: Record<string, string> = {
-      'x-internal-token': this.internalToken,
+      'x-internal-token': token,
       Accept: 'application/json',
     };
     if (ctx.externalWorkspaceId) {
@@ -444,12 +454,17 @@ export class OpenDesignModelGateway implements PlatformModelGateway {
   }
 
   async listLinkModels(ctx: GatewayCallContext): Promise<LinkModelEntry[]> {
+    if (!this.internalToken) {
+      throw new GatewayError('unauthorized', 'OpenDesign internal API token is not configured', {
+        status: 500,
+      });
+    }
     const signal = ctx.signal ?? new AbortController().signal;
     const body = await retryRead(
       () =>
         this.requestJson(`${this.linkUrl}/v1/models`, {
           method: 'GET',
-          headers: this.buildHeaders(ctx),
+          headers: this.buildHeaders(ctx, {}, 'internal'),
           signal,
         }),
       signal,
@@ -868,6 +883,13 @@ export class OpenDesignModelGateway implements PlatformModelGateway {
         unavailable: true,
       };
     }
+    if (!this.internalToken) {
+      return {
+        plan: 'unknown',
+        mediaEntitlement: 'unknown',
+        unavailable: true,
+      };
+    }
 
     const signal = ctx.signal ?? new AbortController().signal;
     const includeQuota = options?.includeQuota === true;
@@ -882,7 +904,7 @@ export class OpenDesignModelGateway implements PlatformModelGateway {
         }`
       : snapshotPath ?? '/api/v1/billing/summary';
     try {
-      const headers = this.buildHeaders(ctx);
+      const headers = this.buildHeaders(ctx, {}, 'internal');
       const summaryPromise = this.requestJson(`${this.apiUrl}${path}`, {
         method: 'GET',
         headers,
@@ -961,9 +983,22 @@ export class OpenDesignModelGateway implements PlatformModelGateway {
     if (input.language) form.set('language', input.language);
     form.set('response_format', 'verbose_json');
 
+    let asrScope: 'media' | 'internal' = 'internal';
+    try {
+      if (new URL(this.asrUrl).pathname.startsWith('/api/v1/media/')) {
+        asrScope = 'media';
+      }
+    } catch {
+      asrScope = 'internal';
+    }
+    if (asrScope === 'internal' && !this.internalToken) {
+      throw new GatewayError('unauthorized', 'OpenDesign internal API token is not configured', {
+        status: 500,
+      });
+    }
     const response = await this.fetcher(this.asrUrl, {
       method: 'POST',
-      headers: this.buildHeaders(ctx),
+      headers: this.buildHeaders(ctx, {}, asrScope),
       body: form,
       redirect: 'error',
       signal: ctx.signal,

@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import { Hono } from 'hono';
 import sharp from 'sharp';
 import { mediaType } from '../../gateway/network.ts';
+import { amrIdentityClientFromAppConfig } from '../../src/auth/amr-identity.ts';
 import {
   InMemoryAuthStore,
   SESSION_COOKIE_NAME,
@@ -1323,5 +1324,254 @@ describe('Hono Routes: /motion-api/models/* & /motion-api/account/*', () => {
     assert.equal(isModelRunnableOnProvider(liveMagi, statusBody.providers), true);
     assert.equal(isModelRunnableOnProvider(previewSeedance, statusBody.providers), false);
     assert.equal(isModelRunnableOnProvider(previewImage, statusBody.providers), false);
+  });
+
+  it('routes /api/v1/media/* to OPENDESIGN_MEDIA_INTERNAL_TOKEN while keeping billing, link, and AmrIdentityClient on OPENDESIGN_INTERNAL_API_TOKEN', async () => {
+    const seen: Array<{ url: string; token: string | null; auth: string | null }> = [];
+    const fetcher = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      seen.push({
+        url,
+        token: headers.get('x-internal-token'),
+        auth: headers.get('authorization'),
+      });
+      if (url.includes('/api/v1/media/models')) {
+        return Response.json({
+          models: [{ model: 'seedream-4', label: 'Seedream 4', kind: 'image', enabled: true }],
+        });
+      }
+      if (url.endsWith('/api/v1/media/uploads')) {
+        return Response.json({ asset_id: 'ast_split_1', upload_url: 'https://storage.example.test/put' });
+      }
+      if (url.includes('storage.example.test/put')) {
+        return new Response(null, { status: 200 });
+      }
+      if (url.endsWith('/api/v1/media/uploads/ast_split_1/commit')) {
+        return Response.json({ status: 'ready' });
+      }
+      if (url.endsWith('/api/v1/media/images/generations')) {
+        return Response.json({ task_id: 'task_split_1' });
+      }
+      if (url.endsWith('/api/v1/media/videos/tasks/task_split_1')) {
+        return Response.json({ status: 'succeeded' });
+      }
+      if (url.endsWith('/api/v1/media/videos/tasks/task_split_1/content')) {
+        return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+      }
+      if (url.includes('/api/internal/billing/summary/usr_split')) {
+        return Response.json({ membershipTier: 'plus', balanceUsd: '12.50' });
+      }
+      if (url.includes('/api/v1/workspaces/ws_split/billing/snapshot')) {
+        return Response.json({ schemaVersion: 1, workspaceId: 'ws_split', designPlanWindows: [] });
+      }
+      if (url.endsWith('/v1/models')) {
+        return Response.json({ data: [{ id: 'gpt-5', owned_by: 'openai' }] });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const config = makeGatewayConfig({
+      MODEL_GATEWAY_MODE: 'opendesign',
+      OPENDESIGN_API_URL: 'https://amr-api.example.test',
+      OPENDESIGN_LINK_URL: 'https://amr-link.example.test',
+      OPENDESIGN_MEDIA_INTERNAL_TOKEN: 'media-scoped-secret-token',
+      OPENDESIGN_INTERNAL_API_TOKEN: 'general-internal-secret-token',
+      OPENDESIGN_S2S_API_KEY: 'legacy-s2s-secret-token',
+      OPENDESIGN_BILLING_SYNC_ENABLED: 'true',
+    });
+
+    const gateway = createPlatformModelGateway(config, {
+      opendesign: { fetcher },
+    }) as OpenDesignModelGateway;
+    const ctx = {
+      workspaceId: 'local-ws',
+      externalWorkspaceId: 'ws_split',
+      appUserId: 'usr_split',
+      amrWorkspaceMemberId: 'mem_split',
+      amrWorkspaceRole: 'owner' as const,
+      amrWorkspaceLifecycleState: 'active' as const,
+    };
+
+    await gateway.listMediaModels(ctx);
+    await gateway.uploadReference(ctx, {
+      bytes: generateDeterministicPng('split-ref'),
+      mimeType: 'image/png',
+      idempotencyKey: 'idem-split',
+    });
+    await gateway.submitTask(ctx, {
+      jobId: 'job-split-1',
+      modality: 'image',
+      mode: 'text-to-image',
+      modelId: 'seedream-4',
+      prompt: 'A minimalist studio desk',
+      parameters: {},
+      inputs: [],
+    });
+    const polled = await gateway.pollTask(ctx, { modality: 'video', remoteTaskId: 'task_split_1' });
+    assert.equal(polled.status, 'succeeded');
+    const stream = await gateway.downloadOutput(ctx, polled.outputs![0]);
+    assert.deepEqual(await streamToBuffer(stream), Buffer.from([1, 2, 3]));
+
+    const billing = await gateway.getBillingSummary(ctx, { includeQuota: true });
+    assert.equal(billing.plan, 'plus');
+    const linkModels = await gateway.listLinkModels(ctx);
+    assert.equal(linkModels.length, 1);
+
+    // Every /api/v1/media/* request must use the scoped media token and never Authorization: Bearer.
+    const mediaRequests = seen.filter((entry) => entry.url.includes('/api/v1/media/'));
+    assert.equal(mediaRequests.length, 6);
+    for (const req of mediaRequests) {
+      assert.equal(req.token, 'media-scoped-secret-token', `expected media token on ${req.url}`);
+      assert.equal(req.auth, null, `must not attach Authorization header on ${req.url}`);
+    }
+
+    // Billing and Link calls must stay on the general internal token and never receive the media token.
+    const internalRequests = seen.filter(
+      (entry) =>
+        entry.url.includes('/api/internal/billing/') ||
+        entry.url.includes('/billing/snapshot') ||
+        entry.url.endsWith('/v1/models'),
+    );
+    assert.equal(internalRequests.length, 3);
+    for (const req of internalRequests) {
+      assert.equal(req.token, 'general-internal-secret-token', `expected internal token on ${req.url}`);
+      assert.equal(req.auth, null);
+    }
+
+    // AmrIdentityClient must also remain bound strictly to OPENDESIGN_INTERNAL_API_TOKEN (not media token).
+    const identityTokens: Array<string | null> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      identityTokens.push(new Headers(init?.headers).get('x-internal-token'));
+      return Response.json({
+        active: true,
+        userId: 'usr_split',
+        workspace: { workspaceId: 'ws_split', workspaceMemberId: 'mem_split', role: 'owner', lifecycleState: 'active' },
+      });
+    }) as typeof fetch;
+    try {
+      const amrIdentity = amrIdentityClientFromAppConfig(config);
+      assert.ok(amrIdentity);
+      await amrIdentity.lookupIdentity('usr_split', { externalWorkspaceId: 'ws_split' });
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+    assert.deepEqual(identityTokens, ['general-internal-secret-token']);
+  });
+
+  it('falls back to OPENDESIGN_INTERNAL_API_TOKEN and OPENDESIGN_S2S_API_KEY when OPENDESIGN_MEDIA_INTERNAL_TOKEN is unset, and fails safely in media-only mode', async () => {
+    const seenFallback: Array<{ url: string; token: string | null }> = [];
+    const fallbackConfig = makeGatewayConfig({
+      MODEL_GATEWAY_MODE: 'opendesign',
+      OPENDESIGN_API_URL: 'https://amr-api.example.test',
+      OPENDESIGN_LINK_URL: 'https://amr-link.example.test',
+      OPENDESIGN_MEDIA_INTERNAL_TOKEN: undefined,
+      OPENDESIGN_INTERNAL_API_TOKEN: undefined,
+      OPENDESIGN_S2S_API_KEY: 'legacy-s2s-only-token',
+    });
+    const fallbackGateway = createPlatformModelGateway(fallbackConfig, {
+      opendesign: {
+        fetcher: async (input, init) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          seenFallback.push({ url, token: new Headers(init?.headers).get('x-internal-token') });
+          return Response.json({ models: [] });
+        },
+      },
+    });
+    await fallbackGateway.listMediaModels({ workspaceId: 'ws-legacy' });
+    assert.equal(seenFallback.length, 1);
+    assert.equal(seenFallback[0].token, 'legacy-s2s-only-token');
+
+    // Least-privilege media-only configuration (e.g., worker-media with only OPENDESIGN_MEDIA_INTERNAL_TOKEN).
+    const seenMediaOnly: Array<{ url: string; token: string | null }> = [];
+    const mediaOnlyConfig = makeGatewayConfig({
+      WORKER_ROLE: 'media',
+      MODEL_GATEWAY_MODE: 'opendesign',
+      OPENDESIGN_API_URL: 'https://amr-api.example.test',
+      OPENDESIGN_LINK_URL: 'https://amr-link.example.test',
+      OPENDESIGN_MEDIA_INTERNAL_TOKEN: 'media-only-scoped-token',
+      OPENDESIGN_INTERNAL_API_TOKEN: undefined,
+      OPENDESIGN_S2S_API_KEY: undefined,
+      OPENDESIGN_BILLING_SYNC_ENABLED: 'true',
+    });
+    const mediaOnlyGateway = createPlatformModelGateway(mediaOnlyConfig, {
+      opendesign: {
+        fetcher: async (input, init) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          seenMediaOnly.push({ url, token: new Headers(init?.headers).get('x-internal-token') });
+          return Response.json({ models: [] });
+        },
+      },
+    }) as OpenDesignModelGateway;
+
+    await mediaOnlyGateway.listMediaModels({ workspaceId: 'ws-media-only' });
+    assert.equal(seenMediaOnly.length, 1);
+    assert.equal(seenMediaOnly[0].token, 'media-only-scoped-token');
+
+    // Billing and Link routes must never leak the media-scoped token or issue unauthenticated requests.
+    const billingWithUser = await mediaOnlyGateway.getBillingSummary({
+      workspaceId: 'ws-media-only',
+      externalWorkspaceId: 'ext-ws-1',
+      appUserId: 'usr-1',
+    });
+    assert.deepEqual(billingWithUser, {
+      plan: 'unknown',
+      mediaEntitlement: 'unknown',
+      unavailable: true,
+    });
+    const billingNoUser = await mediaOnlyGateway.getBillingSummary({
+      workspaceId: 'ws-media-only',
+      externalWorkspaceId: 'ext-ws-1',
+    });
+    assert.deepEqual(billingNoUser, {
+      plan: 'unknown',
+      mediaEntitlement: 'unknown',
+      unavailable: true,
+    });
+    await assert.rejects(
+      () => mediaOnlyGateway.listLinkModels({ workspaceId: 'ws-media-only' }),
+      (error: unknown) => error instanceof GatewayError && error.code === 'unauthorized',
+    );
+    // Unset ASR URL preserves deferred P2 error; non-media ASR URL fails closed without leaking media token.
+    await assert.rejects(
+      () =>
+        mediaOnlyGateway.transcribeAudio(
+          { workspaceId: 'ws-media-only' },
+          { audioWav: generateDeterministicWav('asr-unset') },
+        ),
+      (error: unknown) => isCloudError(error) && error.status === 501,
+    );
+    const nonMediaAsrGateway = createPlatformModelGateway(
+      makeGatewayConfig({
+        WORKER_ROLE: 'media',
+        MODEL_GATEWAY_MODE: 'opendesign',
+        OPENDESIGN_API_URL: 'https://amr-api.example.test',
+        OPENDESIGN_LINK_URL: 'https://amr-link.example.test',
+        OPENDESIGN_ASR_URL: 'https://amr-api.example.test/api/internal/asr/transcribe',
+        OPENDESIGN_MEDIA_INTERNAL_TOKEN: 'media-only-scoped-token',
+        OPENDESIGN_INTERNAL_API_TOKEN: undefined,
+        OPENDESIGN_S2S_API_KEY: undefined,
+      }),
+      {
+        opendesign: {
+          fetcher: async (input, init) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+            seenMediaOnly.push({ url, token: new Headers(init?.headers).get('x-internal-token') });
+            return Response.json({ text: 'should not be called' });
+          },
+        },
+      },
+    ) as OpenDesignModelGateway;
+    await assert.rejects(
+      () =>
+        nonMediaAsrGateway.transcribeAudio(
+          { workspaceId: 'ws-media-only' },
+          { audioWav: generateDeterministicWav('asr-internal') },
+        ),
+      (error: unknown) => error instanceof GatewayError && error.code === 'unauthorized',
+    );
+    assert.equal(seenMediaOnly.length, 1, 'media-only mode must not fire HTTP requests for billing, link, or non-media ASR endpoints');
+    assert.equal(amrIdentityClientFromAppConfig(mediaOnlyConfig), undefined);
   });
 });
