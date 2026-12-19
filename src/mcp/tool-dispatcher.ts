@@ -31,6 +31,7 @@ import {
   GatewayError,
   buildGatewayStatus,
   gatewayCallContextFromAuth,
+  loadMediaCatalogWithBilling,
   type PlatformModelGateway,
 } from '../services/model-gateway.ts';
 import type { CloudImportAssetsService } from './import-assets.ts';
@@ -830,14 +831,13 @@ export class McpToolDispatcher {
         throw new CloudError('SERVICE_UNAVAILABLE', 'Model gateway is not wired', { status: 503, applied: false });
       }
       const callCtx = gatewayCallContextFromAuth(auth);
+      const catalog = loadMediaCatalogWithBilling(this.ports.gateway, callCtx);
       const [models, defaults, billing] = await Promise.all([
-        this.ports.gateway.listMediaModels(callCtx),
+        catalog.models,
         this.ports.getWorkspaceDefaultModels
           ? this.ports.getWorkspaceDefaultModels(auth.workspaceId)
           : Promise.resolve({}),
-        this.ports.gateway.getBillingSummary
-          ? this.ports.gateway.getBillingSummary(callCtx)
-          : Promise.resolve(null),
+        catalog.billing,
       ]);
       // Never leak raw balanceUsd to MCP inspect (advisory entitlement/plan/hasBalance only).
       const safeBilling = billing

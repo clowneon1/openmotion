@@ -7,7 +7,7 @@ import {
   streamMedia,
   type Fetcher,
 } from '../../gateway/network.ts';
-import type { Modality, Model } from '../../shared/gateway.ts';
+import { modalities, type Modality, type Model } from '../../shared/gateway.ts';
 import {
   generationOptions,
   resolveGenerationParameters,
@@ -18,12 +18,14 @@ import {
   GatewayError,
   buildGatewayPollError,
   normalizeGatewayErrorMessage,
+  type BillingSummaryOptions,
   type GatewayBillingSummary,
   type GatewayCallContext,
   type GatewaySubmitInput,
   type GatewayTaskOutput,
   type GatewayTaskPollResult,
   type LinkModelEntry,
+  type MediaModelListOptions,
   type PlatformModelGateway,
   type TranscriptSegment,
 } from './model-gateway.ts';
@@ -50,6 +52,59 @@ export function modelCatalogCacheKey(
 ): string {
   const actorScope = ctx.appUserId || ctx.amrWorkspaceMemberId || ctx.externalUserId || 'anon';
   return `om:gateway:models:${ctx.externalWorkspaceId || 'global'}:${actorScope}`;
+}
+
+type ModelCatalogMeta = Pick<GatewayBillingSummary, 'plan' | 'mediaEntitlement'>;
+type CachedModelCatalog = Partial<ModelCatalogMeta> & { version: 2; models: Model[] };
+
+function catalogBillingMeta(billing?: GatewayBillingSummary | null): ModelCatalogMeta | undefined {
+  const plan = billing?.plan.trim().toLowerCase();
+  if (!billing || billing.unavailable || !plan || plan === 'unknown') return undefined;
+  return { plan, mediaEntitlement: billing.mediaEntitlement };
+}
+
+export function isModelCatalogStaleForBilling(
+  cachedMeta: Partial<ModelCatalogMeta>,
+  billing?: GatewayBillingSummary | null,
+): boolean {
+  const current = catalogBillingMeta(billing);
+  if (!current) return false;
+  const plan = cachedMeta.plan?.trim().toLowerCase();
+  return (
+    (plan ? plan !== current.plan : current.mediaEntitlement === 'included') ||
+    (cachedMeta.mediaEntitlement !== undefined && cachedMeta.mediaEntitlement !== current.mediaEntitlement)
+  );
+}
+
+function isCachedModel(value: unknown): value is Model {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return (
+    [row.id, row.provider, row.modelId, row.label, row.mode].every(
+      (field) => typeof field === 'string' && field.trim() !== '',
+    ) &&
+    modalities.some((modality) => modality === row.modality) &&
+    (row.source === undefined || row.source === 'live' || row.source === 'builtin' || row.source === 'custom')
+  );
+}
+
+function parseModelCatalog(raw: string | null): CachedModelCatalog | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    // Legacy arrays have no information about the plan that produced them.
+    const entry = Array.isArray(parsed) ? { version: 2, models: parsed } : parsed;
+    if (entry?.version !== 2 || !Array.isArray(entry.models) || !entry.models.length) return null;
+    if (!entry.models.every(isCachedModel)) return null;
+    if (entry.plan !== undefined && typeof entry.plan !== 'string') return null;
+    if (
+      entry.mediaEntitlement !== undefined &&
+      !['included', 'not-included', 'unknown'].includes(entry.mediaEntitlement)
+    ) return null;
+    return entry;
+  } catch {
+    return null;
+  }
 }
 
 export interface OpenDesignGatewayOptions {
@@ -243,6 +298,7 @@ export class OpenDesignModelGateway implements PlatformModelGateway {
   private readonly fetcher: Fetcher;
   private readonly mediaStreamer: (url: string, init: RequestInit) => Promise<Response>;
   private readonly cache?: ModelCatalogCache;
+  private readonly catalogInvalidations = new Map<string, Promise<void>>();
   private readonly allowHttpTargets: boolean;
 
   constructor(options: OpenDesignGatewayOptions) {
@@ -354,20 +410,18 @@ export class OpenDesignModelGateway implements PlatformModelGateway {
 
   async listMediaModels(
     ctx: GatewayCallContext,
-    options: { refresh?: boolean } = {},
+    options: MediaModelListOptions = {},
   ): Promise<Model[]> {
     const cacheKey = modelCatalogCacheKey(ctx);
+    // A standalone billing response can precede its Redis deletion. Order only same-key lookups.
+    const invalidation = this.catalogInvalidations.get(cacheKey);
+    if (invalidation) await invalidation;
     if (this.cache && !options.refresh) {
-      const cached = await this.cache.get(cacheKey);
+      const cached = parseModelCatalog(await this.cache.get(cacheKey));
       if (cached) {
-        try {
-          const parsed = JSON.parse(cached) as Model[];
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            return parsed;
-          }
-        } catch {
-          // Cache corrupt; fall through to live fetch.
-        }
+        if (!isModelCatalogStaleForBilling(cached, await options.billing)) return cached.models;
+        // Retire the stale entry even if the subsequent upstream read fails.
+        await this.cache.del?.(cacheKey).catch(() => {});
       }
     }
 
@@ -434,7 +488,12 @@ export class OpenDesignModelGateway implements PlatformModelGateway {
 
     if (this.cache) {
       if (liveModels.length > 0) {
-        await this.cache.set(cacheKey, JSON.stringify(liveModels), MODEL_CACHE_TTL_SEC);
+        const entry: CachedModelCatalog = {
+          version: 2,
+          models: liveModels,
+          ...catalogBillingMeta(await options.billing),
+        };
+        await this.cache.set(cacheKey, JSON.stringify(entry), MODEL_CACHE_TTL_SEC);
       } else {
         await this.cache.del?.(cacheKey);
       }
@@ -857,9 +916,25 @@ export class OpenDesignModelGateway implements PlatformModelGateway {
     throw new GatewayError('provider_error', 'Output contains no downloadable source');
   }
 
+  private invalidateStaleCatalog(ctx: GatewayCallContext, billing: GatewayBillingSummary) {
+    const cache = this.cache;
+    if (!cache?.del || !catalogBillingMeta(billing)) return;
+    const key = modelCatalogCacheKey(ctx);
+    const invalidate = async () => {
+      const cached = parseModelCatalog(await cache.get(key));
+      if (cached && isModelCatalogStaleForBilling(cached, billing)) await cache.del?.(key);
+    };
+    const previous = this.catalogInvalidations.get(key);
+    const pending = (previous ? previous.then(invalidate) : invalidate()).catch(() => {});
+    this.catalogInvalidations.set(key, pending);
+    void pending.then(() => {
+      if (this.catalogInvalidations.get(key) === pending) this.catalogInvalidations.delete(key);
+    });
+  }
+
   async getBillingSummary(
     ctx: GatewayCallContext,
-    options?: { refresh?: boolean; includeQuota?: boolean },
+    options?: BillingSummaryOptions,
   ): Promise<GatewayBillingSummary> {
     if (!this.billingSyncEnabled) {
       return {
@@ -921,13 +996,18 @@ export class OpenDesignModelGateway implements PlatformModelGateway {
         ctx.externalWorkspaceId && quotaSource
           ? designPlanQuota(quotaSource, ctx.externalWorkspaceId)
           : undefined;
-      return {
+      const billing: GatewayBillingSummary = {
         plan: tier.plan,
         mediaEntitlement: tier.mediaEntitlement,
         hasBalance: Number.isFinite(numericBalance) ? numericBalance > 0 : undefined,
         balanceUsd: balanceStr,
         ...(quota ? { quota } : {}),
       };
+      if (!options?.loadingCatalog) {
+        // A standalone billing read must not depend on Redis latency or availability.
+        this.invalidateStaleCatalog(ctx, billing);
+      }
+      return billing;
     } catch (error) {
       const errorStatus = error instanceof GatewayError ? error.status : undefined;
       return {

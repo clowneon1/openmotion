@@ -1,19 +1,24 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { describe, it } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import { Hono } from 'hono';
 import sharp from 'sharp';
 import { mediaType } from '../../gateway/network.ts';
+import type { GatewayStatus, Model } from '../../shared/gateway.ts';
 import {
   InMemoryAuthStore,
   SESSION_COOKIE_NAME,
   createAuthMiddleware,
   createBrowserSession,
   createPat,
+  createRedisAuthCache,
   type AuthEnv,
 } from '../../src/auth/index.ts';
+import { PAT_SCOPES } from '../../src/contracts/auth.ts';
 import { isCloudError } from '../../src/contracts/errors.ts';
 import { parseConfig, type AppConfig } from '../../src/infra/config.ts';
+import { InMemoryMcpSessionStore, McpToolDispatcher, createMcpHttpRoutes } from '../../src/mcp/index.ts';
 import { createAccountRoutes } from '../../src/routes/account.ts';
 import { createModelRoutes } from '../../src/routes/models.ts';
 import {
@@ -25,8 +30,10 @@ import {
 import {
   GatewayError,
   createPlatformModelGateway,
+  loadMediaCatalogWithBilling,
+  type GatewayBillingSummary,
 } from '../../src/services/model-gateway.ts';
-import { OpenDesignModelGateway } from '../../src/services/opendesign-adapter.ts';
+import { OpenDesignModelGateway, modelCatalogCacheKey } from '../../src/services/opendesign-adapter.ts';
 
 async function streamToBuffer(stream: ReadableStream<Uint8Array>): Promise<Buffer> {
   const reader = stream.getReader();
@@ -54,6 +61,549 @@ function makeGatewayConfig(overrides: Record<string, string | undefined> = {}): 
     ...overrides,
   });
 }
+
+const catalogModelNames = {
+  free: ['happywan_lite'],
+  go: ['happywan_lite'],
+  plus: ['happywan', 'seedance-2.5'],
+  pro: ['happywan', 'seedance-2.5', 'wan-2.7'],
+};
+type CatalogPlan = keyof typeof catalogModelNames;
+
+function catalogIds(plan: CatalogPlan) {
+  return catalogModelNames[plan].map((name) => `opendesign:${name}`);
+}
+
+function modelIds(models: readonly Pick<Model, 'id'>[]) {
+  return models.map((model) => model.id);
+}
+
+async function createCatalogUpgradeFixture(initialPlan: CatalogPlan = 'free') {
+  const internalToken = 'catalog-test-token';
+  const config = makeGatewayConfig({
+    MODEL_GATEWAY_MODE: 'opendesign',
+    OPENDESIGN_INTERNAL_API_TOKEN: internalToken,
+  });
+  const authStore = new InMemoryAuthStore();
+  const tenant = await authStore.projectAmrUserAndWorkspace({
+    oidcSub: 'catalog-auth-user',
+    appUserId: 'catalog-app-user',
+    email: 'catalog-user@example.test',
+    displayName: 'Catalog User',
+    externalWorkspaceId: 'catalog-workspace',
+    workspaceName: 'Catalog Workspace',
+    role: 'owner',
+  });
+  const ctx = {
+    workspaceId: tenant.workspace.id,
+    externalWorkspaceId: tenant.workspace.externalWorkspaceId,
+    appUserId: tenant.user.appUserId,
+    externalUserId: 'catalog-auth-user',
+  };
+  const key = modelCatalogCacheKey(ctx);
+  assert.equal(key, 'om:gateway:models:catalog-workspace:catalog-app-user');
+
+  const controls = {
+    plan: initialPlan,
+    billingResponse: undefined as (() => Promise<Response> | Response) | undefined,
+    modelsResponse: undefined as (() => Response) | undefined,
+    beforeDelete: undefined as ((key: string) => Promise<void>) | undefined,
+  };
+  const redisEntries = new Map<string, { value: string; ttl: number }>();
+  const deletes: string[] = [];
+  const writes: string[] = [];
+  const requests = { billing: 0, models: 0, snapshot: 0 };
+  const cache = createRedisAuthCache({
+    async get(key) {
+      return redisEntries.get(key)?.value ?? null;
+    },
+    async set(key, value, mode, ttl) {
+      assert.equal(mode, 'EX');
+      writes.push(key);
+      redisEntries.set(key, { value, ttl });
+    },
+    async del(key) {
+      deletes.push(key);
+      await controls.beforeDelete?.(key);
+      redisEntries.delete(key);
+    },
+  });
+  const gatewayOptions: ConstructorParameters<typeof OpenDesignModelGateway>[0] = {
+    apiUrl: 'https://amr-api.example.test',
+    linkUrl: 'https://amr-link.example.test',
+    internalToken,
+    billingSyncEnabled: true,
+    cache,
+    fetcher: async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      assert.equal(init?.method, 'GET');
+      if (url.pathname === '/api/v1/media/models') {
+        requests.models++;
+        assert.equal(url.searchParams.get('include_audio'), 'true');
+        assert.equal(new Headers(init.headers).get('x-workspace-team-id'), ctx.externalWorkspaceId);
+        return controls.modelsResponse?.() ?? Response.json({
+          models: catalogModelNames[controls.plan].map((model) => ({ model, kind: 'video' })),
+        });
+      }
+      if (url.pathname === '/api/internal/billing/summary/catalog-app-user') {
+        requests.billing++;
+        assert.equal(url.searchParams.get('workspaceId'), ctx.externalWorkspaceId);
+        return controls.billingResponse?.() ?? Response.json({
+          membershipTier: controls.plan === 'free' ? null : controls.plan,
+          subscriptionEntitlementStatus: controls.plan === 'free' ? null : 'active',
+          totalAvailableCreditsUsd: controls.plan === 'free' ? '0.00' : '223.41',
+        });
+      }
+      if (url.pathname === '/api/v1/workspaces/catalog-workspace/billing/snapshot') {
+        requests.snapshot++;
+        return Response.json({
+          schemaVersion: 1,
+          workspaceId: ctx.externalWorkspaceId,
+          designPlanWindows: [],
+        });
+      }
+      throw new Error(`Unexpected gateway request: ${url}`);
+    },
+  };
+  const gateway = new OpenDesignModelGateway(gatewayOptions);
+
+  const app = new Hono<AuthEnv>();
+  app.use('/motion-api/*', createAuthMiddleware({ config, store: authStore }));
+  app.route('/motion-api/models', createModelRoutes({ gateway, authStore }));
+  app.route('/motion-api/account', createAccountRoutes({ config, authStore, gateway, cache }));
+  app.route('/', createMcpHttpRoutes({
+    config,
+    dispatcher: new McpToolDispatcher(config, { gateway }),
+    sessionStore: new InMemoryMcpSessionStore(),
+    auth: { config, store: authStore },
+  }));
+  const session = await createBrowserSession(authStore, {
+    userId: tenant.user.id,
+    workspaceId: tenant.workspace.id,
+  });
+
+  async function getJson<T>(path: string): Promise<T> {
+    const response = await app.request(path, {
+      headers: { Cookie: `${SESSION_COOKIE_NAME}=${session.token}` },
+    });
+    assert.equal(response.status, 200, path);
+    return response.json() as Promise<T>;
+  }
+
+  async function callMediaTool<T>(action: 'inspect' | 'models'): Promise<T> {
+    const pat = await createPat(authStore, {
+      workspaceId: tenant.workspace.id,
+      userId: tenant.user.id,
+      role: 'owner',
+      scopes: [...PAT_SCOPES],
+      authMode: 'oidc',
+      authMethod: 'session_cookie',
+    }, { name: 'Catalog acceptance test' });
+    const response = await app.request(`${config.APP_PUBLIC_ORIGIN}/mcp`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${pat.token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'openmotion_media_use', arguments: { action } },
+      }),
+    });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    if (action === 'inspect') assert.doesNotMatch(body, /balanceUsd|223\.41/);
+    const rpc = JSON.parse(body) as {
+      id: number;
+      result?: { isError?: boolean; structuredContent: T };
+    };
+    assert.equal(rpc.id, 1);
+    assert.ok(rpc.result, body);
+    assert.notEqual(rpc.result.isError, true, body);
+    return rpc.result.structuredContent;
+  }
+
+  function assertCachedCatalog(plan: CatalogPlan, models?: Model[]) {
+    const saved = redisEntries.get(key);
+    assert.ok(saved, `missing catalog at ${key}`);
+    assert.equal(saved.ttl, 300);
+    const entry = JSON.parse(saved.value);
+    assert.equal(entry.version, 2);
+    assert.equal(entry.plan, plan);
+    assert.equal(entry.mediaEntitlement, plan === 'free' || plan === 'go' ? 'not-included' : 'included');
+    assert.deepEqual(modelIds(entry.models), catalogIds(plan));
+    if (models) assert.deepEqual(entry.models, models);
+    return entry.models as Model[];
+  }
+
+  function assertCatalogCalls({ models, billing }: { models: number; billing: number }) {
+    assert.equal(requests.models, models, 'upstream /api/v1/media/models calls');
+    assert.equal(requests.billing, billing, 'upstream billing summary calls');
+  }
+
+  async function loadCatalog(options?: { refresh?: boolean }) {
+    const sources = loadMediaCatalogWithBilling(gateway, ctx, options);
+    const [models, billing] = await Promise.all([sources.models, sources.billing]);
+    return { models, billing };
+  }
+
+  async function primeCatalog() {
+    const plan = controls.plan;
+    const { models } = await loadCatalog();
+    assert.deepEqual(modelIds(models), catalogIds(plan));
+    assertCachedCatalog(plan, models);
+    assertCatalogCalls({ models: 1, billing: 1 });
+    assert.deepEqual(writes, [key]);
+    assert.deepEqual(deletes, []);
+    return models;
+  }
+
+  return {
+    ctx, key, redisEntries, requests, writes, deletes, controls, gateway, gatewayOptions, getJson, callMediaTool,
+    assertCachedCatalog, assertCatalogCalls, loadCatalog, primeCatalog,
+  };
+}
+
+type CatalogResponse = { models: Model[] };
+type AccountCatalogResponse = {
+  authenticated: boolean;
+  user: { appUserId: string; planTier: string };
+  activeWorkspace: { id: string; externalWorkspaceId: string };
+  billing: GatewayBillingSummary;
+  modelGateway: { availableModelCount?: number };
+};
+
+function assertPlusStatus(status: GatewayStatus) {
+  assert.deepEqual(status.capabilities.flatMap((capability) => capability.modelIds), catalogIds('plus'));
+  assert.equal(status.routes.video, 'opendesign:happywan');
+  assert.equal(status.providers[0].plan, 'plus');
+  assert.equal(status.providers[0].mediaEntitlement, 'included');
+  assert.equal(status.providers[0].hasBalance, true);
+  assert.doesNotMatch(JSON.stringify(status), /balanceUsd|223\.41/);
+}
+
+describe('OPEND-7596 model catalog cache', () => {
+  const transitions = [
+    ['free', 'plus'], ['go', 'plus'], ['plus', 'pro'], ['plus', 'free'],
+  ] as const;
+  for (const [from, to] of transitions) {
+    it(`refreshes a nonempty ${from} catalog after changing to ${to} without refresh=true`, async () => {
+      const fixture = await createCatalogUpgradeFixture(from);
+      await fixture.primeCatalog();
+      fixture.controls.plan = to;
+
+      const { models, billing } = await fixture.loadCatalog();
+      assert.deepEqual(modelIds(models), catalogIds(to));
+      assert.equal(billing?.plan, to);
+      fixture.assertCachedCatalog(to, models);
+      fixture.assertCatalogCalls({ models: 2, billing: 2 });
+      assert.deepEqual(fixture.deletes, [fixture.key]);
+      assert.deepEqual(fixture.writes, [fixture.key, fixture.key]);
+    });
+  }
+
+  for (const plan of ['free', 'plus'] as const) {
+    it(`makes zero upstream model requests on a steady ${plan} cache hit`, async () => {
+      const fixture = await createCatalogUpgradeFixture(plan);
+      await fixture.primeCatalog();
+      const saved = fixture.redisEntries.get(fixture.key);
+      const { models, billing } = await fixture.loadCatalog();
+      assert.deepEqual(modelIds(models), catalogIds(plan));
+      assert.equal(billing?.plan, plan);
+      fixture.assertCatalogCalls({ models: 1, billing: 2 });
+      assert.deepEqual(fixture.writes, [fixture.key]);
+      assert.deepEqual(fixture.deletes, []);
+      assert.deepEqual(fixture.redisEntries.get(fixture.key), saved);
+    });
+
+    it(`handles a legacy nonempty array for ${plan} billing`, async () => {
+      const fixture = await createCatalogUpgradeFixture();
+      const freeModels = await fixture.primeCatalog();
+      const legacy = { value: JSON.stringify(freeModels), ttl: 180 };
+      fixture.redisEntries.set(fixture.key, legacy);
+      fixture.controls.plan = plan;
+
+      const { models, billing } = await fixture.loadCatalog();
+      assert.deepEqual(modelIds(models), catalogIds(plan));
+      assert.equal(billing?.plan, plan);
+      if (plan === 'plus') {
+        fixture.assertCachedCatalog('plus', models);
+        fixture.assertCatalogCalls({ models: 2, billing: 2 });
+        assert.deepEqual(fixture.writes, [fixture.key, fixture.key]);
+        assert.deepEqual(fixture.deletes, [fixture.key]);
+      } else {
+        fixture.assertCatalogCalls({ models: 1, billing: 2 });
+        assert.deepEqual(fixture.writes, [fixture.key]);
+        assert.deepEqual(fixture.deletes, []);
+        assert.deepEqual(fixture.redisEntries.get(fixture.key), legacy);
+      }
+    });
+  }
+
+  it('refreshes when cached media entitlement differs even if the plan matches', async () => {
+    const fixture = await createCatalogUpgradeFixture();
+    const freeModels = await fixture.primeCatalog();
+    fixture.redisEntries.set(fixture.key, {
+      value: JSON.stringify({ version: 2, plan: 'plus', mediaEntitlement: 'not-included', models: freeModels }),
+      ttl: 300,
+    });
+    fixture.controls.plan = 'plus';
+    const { models } = await fixture.loadCatalog();
+    assert.deepEqual(modelIds(models), catalogIds('plus'));
+    fixture.assertCachedCatalog('plus', models);
+    fixture.assertCatalogCalls({ models: 2, billing: 2 });
+    assert.deepEqual(fixture.deletes, [fixture.key]);
+    assert.deepEqual(fixture.writes, [fixture.key, fixture.key]);
+  });
+
+  for (const refresh of [false, true]) {
+    it(`fetches billing and models concurrently on ${refresh ? 'explicit refresh' : 'a cold miss'}`, async () => {
+      const fixture = await createCatalogUpgradeFixture();
+      if (refresh) await fixture.primeCatalog();
+      const previous = fixture.redisEntries.get(fixture.key);
+      const initialCalls = refresh ? 1 : 0;
+      const releaseBilling = Promise.withResolvers<Response>();
+      fixture.controls.plan = 'plus';
+      fixture.controls.billingResponse = () => releaseBilling.promise;
+      const pending = fixture.getJson<CatalogResponse>(`/motion-api/models/catalog${refresh ? '?refresh=true' : ''}`);
+      try {
+        await setImmediate();
+        fixture.assertCatalogCalls({ models: initialCalls + 1, billing: initialCalls + 1 });
+        assert.deepEqual(fixture.redisEntries.get(fixture.key), previous);
+        assert.equal(fixture.writes.length, initialCalls);
+      } finally {
+        releaseBilling.resolve(Response.json({
+          membershipTier: 'plus', subscriptionEntitlementStatus: 'active', totalAvailableCreditsUsd: '223.41',
+        }));
+      }
+      const { models } = await pending;
+      assert.deepEqual(modelIds(models), catalogIds('plus'));
+      fixture.assertCachedCatalog('plus', models);
+      fixture.assertCatalogCalls({ models: initialCalls + 1, billing: initialCalls + 1 });
+      assert.equal(fixture.writes.length, initialCalls + 1);
+    });
+  }
+
+  type CatalogFixture = Awaited<ReturnType<typeof createCatalogUpgradeFixture>>;
+  const entryPoints: Record<string, (fixture: CatalogFixture) => Promise<void>> = {
+    '/models/catalog': async (fixture) => {
+      const { models } = await fixture.getJson<CatalogResponse>('/motion-api/models/catalog');
+      assert.deepEqual(modelIds(models), catalogIds('plus'));
+      fixture.assertCachedCatalog('plus', models);
+    },
+    '/models/status': async (fixture) => {
+      assertPlusStatus(await fixture.getJson<GatewayStatus>('/motion-api/models/status'));
+    },
+    '/account/summary': async (fixture) => {
+      const account = await fixture.getJson<AccountCatalogResponse>('/motion-api/account/summary');
+      assert.equal(account.authenticated, true);
+      assert.equal(account.user.appUserId, fixture.ctx.appUserId);
+      assert.equal(account.user.planTier, 'plus');
+      assert.equal(account.activeWorkspace.id, fixture.ctx.workspaceId);
+      assert.equal(account.billing.plan, 'plus');
+      assert.equal(account.billing.mediaEntitlement, 'included');
+      assert.equal(account.billing.balanceUsd, '223.41');
+      // Account summary exposes a count. The same request writes the full catalog to Redis.
+      assert.equal(account.modelGateway.availableModelCount, catalogIds('plus').length);
+    },
+    'MCP inspect': async (fixture) => {
+      assertPlusStatus(await fixture.callMediaTool<GatewayStatus>('inspect'));
+    },
+  };
+  for (const [entry, request] of Object.entries(entryPoints)) {
+    it(`returns Plus to ${entry} on its first request after Free upgrades`, async () => {
+      const fixture = await createCatalogUpgradeFixture();
+      await fixture.primeCatalog();
+      fixture.controls.plan = 'plus';
+
+      await request(fixture);
+      fixture.assertCachedCatalog('plus');
+      fixture.assertCatalogCalls({ models: 2, billing: 2 });
+      assert.equal(fixture.requests.snapshot, entry === '/account/summary' ? 1 : 0);
+      assert.deepEqual(fixture.writes, [fixture.key, fixture.key]);
+      assert.deepEqual(fixture.deletes, [fixture.key]);
+    });
+  }
+
+  it('waits for slow standalone billing invalidation before an unpaired model read of the same key', { timeout: 3000 }, async () => {
+    const fixture = await createCatalogUpgradeFixture();
+    const freeModels = await fixture.primeCatalog();
+    const previous = fixture.redisEntries.get(fixture.key);
+    const releaseDelete = Promise.withResolvers<void>();
+    fixture.controls.beforeDelete = async (key) => {
+      assert.equal(key, fixture.key);
+      await releaseDelete.promise;
+    };
+    fixture.controls.plan = 'plus';
+    const otherCtx = { ...fixture.ctx, externalWorkspaceId: 'other-workspace' };
+    const otherKey = modelCatalogCacheKey(otherCtx);
+    assert.equal(otherKey, 'om:gateway:models:other-workspace:catalog-app-user');
+    assert.ok(previous);
+    fixture.redisEntries.set(otherKey, previous);
+
+    let settled = false;
+    const billing = await fixture.gateway.getBillingSummary(fixture.ctx);
+    assert.equal(billing.plan, 'plus');
+    const pendingModels = fixture.gateway.listMediaModels(fixture.ctx).finally(() => { settled = true; });
+    try {
+      await setImmediate();
+      assert.deepEqual(fixture.deletes, [fixture.key]);
+      assert.deepEqual(await fixture.gateway.listMediaModels(otherCtx), freeModels);
+      assert.equal(settled, false);
+      assert.deepEqual(fixture.redisEntries.get(fixture.key), previous);
+      fixture.assertCatalogCalls({ models: 1, billing: 2 });
+    } finally {
+      releaseDelete.resolve();
+    }
+
+    const models = await pendingModels;
+    assert.deepEqual(modelIds(models), catalogIds('plus'));
+    const saved = fixture.redisEntries.get(fixture.key);
+    assert.ok(saved);
+    assert.equal(saved.ttl, 300);
+    assert.deepEqual(JSON.parse(saved.value).models, models);
+    assert.deepEqual(fixture.redisEntries.get(otherKey), previous);
+    assert.deepEqual(fixture.writes, [fixture.key, fixture.key]);
+    assert.deepEqual(fixture.deletes, [fixture.key]);
+    assert.deepEqual(modelIds((await fixture.getJson<CatalogResponse>('/motion-api/models')).models), catalogIds('plus'));
+    assert.deepEqual(modelIds((await fixture.callMediaTool<CatalogResponse>('models')).models), catalogIds('plus'));
+    fixture.assertCatalogCalls({ models: 2, billing: 2 });
+  });
+
+  const cachedModel = {
+    id: 'opendesign:happywan_lite',
+    provider: 'opendesign',
+    modelId: 'happywan_lite',
+    label: 'HappyWan Lite',
+    modality: 'video',
+    mode: 'text-to-video',
+    source: 'live',
+  };
+  const plusCacheEntry = { version: 2, plan: 'plus', mediaEntitlement: 'included' };
+  const invalidEntries = [
+    ['malformed JSON', 'plus', '{'],
+    ['invalid envelope', 'plus', JSON.stringify({ version: 2, plan: 'plus', models: { id: 'opendesign:happywan_lite' } })],
+    ['invalid plan metadata', 'plus', JSON.stringify({ ...plusCacheEntry, plan: false, models: [cachedModel] })],
+    ['invalid model rows', 'plus', JSON.stringify({ ...plusCacheEntry, models: [cachedModel, null] })],
+    ['invalid legacy model rows', 'free', JSON.stringify([null])],
+    ['an invalid model source', 'plus', JSON.stringify({ ...plusCacheEntry, models: [{ ...cachedModel, source: 'other' }] })],
+    ['a null legacy model source', 'free', JSON.stringify([{ ...cachedModel, source: null }])],
+    ['a missing model ID', 'plus', JSON.stringify({ ...plusCacheEntry, models: [{ ...cachedModel, modelId: undefined }] })],
+    ['a blank model label', 'plus', JSON.stringify({ ...plusCacheEntry, models: [{ ...cachedModel, label: ' ' }] })],
+    ['an unsupported model modality', 'plus', JSON.stringify({ ...plusCacheEntry, models: [{ ...cachedModel, modality: 'text' }] })],
+  ] as const;
+  for (const [label, plan, value] of invalidEntries) {
+    it(`recovers a catalog cached with ${label}`, async () => {
+      const fixture = await createCatalogUpgradeFixture(plan);
+      fixture.redisEntries.set(fixture.key, { value, ttl: 90 });
+
+      const { models } = await fixture.loadCatalog();
+      assert.deepEqual({
+        modelIds: models.map((model) => model?.id),
+        upstreamModelCalls: fixture.requests.models,
+        cacheWrites: fixture.writes,
+      }, {
+        modelIds: catalogIds(plan),
+        upstreamModelCalls: 1,
+        cacheWrites: [fixture.key],
+      });
+      fixture.assertCachedCatalog(plan, models);
+      fixture.assertCatalogCalls({ models: 1, billing: 1 });
+    });
+  }
+
+  for (const unavailable of [false, true]) {
+    it(`preserves a valid Plus cache when billing ${unavailable ? 'is unavailable' : 'returns an unknown plan'}`, async () => {
+      const fixture = await createCatalogUpgradeFixture('plus');
+      await fixture.primeCatalog();
+      const previous = fixture.redisEntries.get(fixture.key);
+      fixture.controls.plan = 'free';
+      fixture.controls.billingResponse = () => unavailable ? Response.json({}, { status: 503 }) : Response.json({});
+
+      const billing = await fixture.gateway.getBillingSummary(fixture.ctx);
+      assert.equal(billing.plan, 'unknown');
+      assert.equal(billing.unavailable, unavailable ? true : undefined);
+      const { models } = await fixture.getJson<CatalogResponse>('/motion-api/models/catalog');
+      assert.deepEqual(modelIds(models), catalogIds('plus'));
+      fixture.assertCatalogCalls({ models: 1, billing: 3 });
+      assert.deepEqual(fixture.redisEntries.get(fixture.key), previous);
+      assert.deepEqual(fixture.deletes, []);
+      assert.deepEqual(fixture.writes, [fixture.key]);
+    });
+  }
+
+  it('preserves the catalog for an unavailable billing summary with a known placeholder plan', async () => {
+    const fixture = await createCatalogUpgradeFixture('plus');
+    await fixture.primeCatalog();
+    const previous = fixture.redisEntries.get(fixture.key);
+    const gateway = new OpenDesignModelGateway({ ...fixture.gatewayOptions, billingSyncEnabled: false });
+    fixture.controls.plan = 'free';
+
+    const standaloneBilling = await gateway.getBillingSummary(fixture.ctx);
+    assert.equal(standaloneBilling.plan, 'cloud');
+    assert.equal(standaloneBilling.unavailable, true);
+    const sources = loadMediaCatalogWithBilling(gateway, fixture.ctx);
+    const [models, billing] = await Promise.all([sources.models, sources.billing]);
+    assert.deepEqual(billing, standaloneBilling);
+    assert.deepEqual(modelIds(models), catalogIds('plus'));
+    fixture.assertCatalogCalls({ models: 1, billing: 1 });
+    assert.deepEqual(fixture.redisEntries.get(fixture.key), previous);
+    assert.deepEqual(fixture.deletes, []);
+    assert.deepEqual(fixture.writes, [fixture.key]);
+  });
+
+  it('returns a live catalog on a cold miss when the upstream billing request fails', async () => {
+    const fixture = await createCatalogUpgradeFixture('plus');
+    fixture.controls.billingResponse = () => Response.json({}, { status: 503 });
+    const { models } = await fixture.getJson<CatalogResponse>('/motion-api/models/catalog');
+    assert.deepEqual(modelIds(models), catalogIds('plus'));
+    fixture.assertCatalogCalls({ models: 1, billing: 1 });
+    const saved = fixture.redisEntries.get(fixture.key);
+    assert.ok(saved);
+    assert.equal(saved.ttl, 300);
+    assert.deepEqual(JSON.parse(saved.value), { version: 2, models });
+    assert.deepEqual(fixture.deletes, []);
+    assert.deepEqual(fixture.writes, [fixture.key]);
+  });
+
+  it('returns account and billing during model failure, evicts the stale catalog, and retries on the next request', async () => {
+    const fixture = await createCatalogUpgradeFixture();
+    await fixture.primeCatalog();
+    fixture.controls.plan = 'plus';
+    let cachedAtFailedFetch: boolean | undefined;
+    fixture.controls.modelsResponse = () => {
+      cachedAtFailedFetch = fixture.redisEntries.has(fixture.key);
+      return Response.json({ code: 'invalid_request', message: 'Fixture model catalog failure' }, { status: 400 });
+    };
+
+    const account = await fixture.getJson<AccountCatalogResponse>('/motion-api/account/summary');
+    assert.equal(account.authenticated, true);
+    assert.equal(account.user.appUserId, fixture.ctx.appUserId);
+    assert.equal(account.user.planTier, 'plus');
+    assert.equal(account.activeWorkspace.id, fixture.ctx.workspaceId);
+    assert.equal(account.activeWorkspace.externalWorkspaceId, fixture.ctx.externalWorkspaceId);
+    assert.equal(account.billing.plan, 'plus');
+    assert.equal(account.billing.mediaEntitlement, 'included');
+    assert.equal(account.billing.balanceUsd, '223.41');
+    assert.equal(Object.hasOwn(account.modelGateway, 'availableModelCount'), false);
+    assert.equal(cachedAtFailedFetch, false, 'stale cache must be retired before refetch');
+    assert.equal(fixture.redisEntries.has(fixture.key), false);
+    fixture.assertCatalogCalls({ models: 2, billing: 2 });
+    assert.deepEqual(fixture.deletes, [fixture.key]);
+    assert.deepEqual(fixture.writes, [fixture.key]);
+
+    fixture.controls.modelsResponse = undefined;
+    const { models } = await fixture.getJson<CatalogResponse>('/motion-api/models/catalog');
+    assert.deepEqual(modelIds(models), catalogIds('plus'));
+    fixture.assertCachedCatalog('plus', models);
+    fixture.assertCatalogCalls({ models: 3, billing: 3 });
+    assert.deepEqual(fixture.writes, [fixture.key, fixture.key]);
+    assert.deepEqual(fixture.deletes, [fixture.key]);
+  });
+});
 
 describe('MockModelGateway Deterministic Valid PNG/MP4/WAV Generation', () => {
   it('generates valid PNG (Sharp-decodable), WAV (RIFF/PCM), and MP4 (ISO BMFF) buffers deterministically', async () => {
@@ -988,8 +1538,6 @@ describe('Hono Routes: /motion-api/models/* & /motion-api/account/*', () => {
   it('evicts session, AMR identity, and model catalog caches on Free -> Plus workspace switch so media models immediately reflect Plus entitlement', async () => {
     const { AmrIdentityClient, amrIdentityCacheKey } = await import('../../src/auth/amr-identity.ts');
     const { InMemoryAuthCache } = await import('../../src/auth/store.ts');
-    const { modelCatalogCacheKey } = await import('../../src/services/opendesign-adapter.ts');
-
     const config = makeGatewayConfig({
       AUTH_MODE: 'oidc',
       OPENDESIGN_CONSOLE_URL: 'https://console.example.test',

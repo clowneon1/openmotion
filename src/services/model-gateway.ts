@@ -98,6 +98,19 @@ export interface GatewayBillingSummary {
   readonly errorStatus?: number;
 }
 
+export interface MediaModelListOptions {
+  refresh?: boolean;
+  /** A shared in-flight summary lets a cache miss start fetching models immediately. */
+  billing?: GatewayBillingSummary | null | Promise<GatewayBillingSummary | null>;
+}
+
+export interface BillingSummaryOptions {
+  refresh?: boolean;
+  includeQuota?: boolean;
+  /** The paired model lookup owns cache validation and replacement. */
+  loadingCatalog?: boolean;
+}
+
 export interface LinkModelEntry {
   readonly id: string;
   readonly label: string;
@@ -113,7 +126,7 @@ export interface TranscriptSegment {
 export interface PlatformModelGateway {
   readonly providerId: 'opendesign';
   readonly mode: 'opendesign' | 'mock';
-  listMediaModels(ctx: GatewayCallContext, options?: { refresh?: boolean }): Promise<Model[]>;
+  listMediaModels(ctx: GatewayCallContext, options?: MediaModelListOptions): Promise<Model[]>;
   listLinkModels?(ctx: GatewayCallContext): Promise<LinkModelEntry[]>;
   uploadReference(
     ctx: GatewayCallContext,
@@ -130,7 +143,7 @@ export interface PlatformModelGateway {
   ): Promise<ReadableStream<Uint8Array>>;
   getBillingSummary?(
     ctx: GatewayCallContext,
-    options?: { refresh?: boolean; includeQuota?: boolean },
+    options?: BillingSummaryOptions,
   ): Promise<GatewayBillingSummary>;
   transcribeAudio?(
     ctx: GatewayCallContext,
@@ -141,6 +154,20 @@ export interface PlatformModelGateway {
       parameters?: Record<string, unknown>;
     },
   ): Promise<TranscriptSegment[]>;
+}
+
+/** Keep the results independent so each caller can tolerate failure of either source. */
+export function loadMediaCatalogWithBilling(
+  gateway: PlatformModelGateway,
+  ctx: GatewayCallContext,
+  options: { refresh?: boolean; includeQuota?: boolean; skipBilling?: boolean } = {},
+) {
+  const { refresh, includeQuota, skipBilling } = options;
+  const billing = !skipBilling && gateway.getBillingSummary
+    ? gateway.getBillingSummary(ctx, { refresh, includeQuota, loadingCatalog: true })
+    : Promise.resolve(null);
+  const models = gateway.listMediaModels(ctx, { refresh, billing: billing.catch(() => null) });
+  return { models, billing };
 }
 
 // ---------------------------------------------------------------------------

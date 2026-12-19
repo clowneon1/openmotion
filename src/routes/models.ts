@@ -10,6 +10,7 @@ import {
   GatewayError,
   buildGatewayStatus,
   gatewayCallContextFromAuth,
+  loadMediaCatalogWithBilling,
   type PlatformModelGateway,
 } from '../services/model-gateway.ts';
 import { buildOpenDesignPreviewModels } from '../../shared/opendesign-preview-catalog.ts';
@@ -136,12 +137,14 @@ export function createModelRoutes(deps: ModelRoutesDeps): Hono<AuthEnv> {
       assertScope(auth, 'assets:read');
       const refresh = c.req.query('refresh') === 'true';
       const ctx = gatewayCallContextFromAuth(auth, { signal: c.req.raw.signal });
+      const catalog = loadMediaCatalogWithBilling(deps.gateway, ctx, {
+        refresh,
+        skipBilling: deps.gateway.mode !== 'opendesign',
+      });
       const [liveModels, defaults, billing] = await Promise.all([
-        deps.gateway.listMediaModels(ctx, { refresh }),
+        catalog.models,
         loadWorkspaceDefaults(auth.workspaceId),
-        deps.gateway.mode === 'opendesign' && deps.gateway.getBillingSummary
-          ? deps.gateway.getBillingSummary(ctx, { refresh }).catch(() => null)
-          : Promise.resolve(null),
+        catalog.billing.catch(() => null),
       ]);
       let models = liveModels;
       if (billing) {
@@ -180,12 +183,11 @@ export function createModelRoutes(deps: ModelRoutesDeps): Hono<AuthEnv> {
       assertScope(auth, 'assets:read');
       const refresh = c.req.query('refresh') === 'true';
       const ctx = gatewayCallContextFromAuth(auth, { signal: c.req.raw.signal });
+      const catalog = loadMediaCatalogWithBilling(deps.gateway, ctx, { refresh });
       const [models, defaults, billing] = await Promise.all([
-        deps.gateway.listMediaModels(ctx, { refresh }),
+        catalog.models,
         loadWorkspaceDefaults(auth.workspaceId),
-        deps.gateway.getBillingSummary
-          ? deps.gateway.getBillingSummary(ctx, { refresh })
-          : Promise.resolve(null),
+        catalog.billing,
       ]);
       // Strip raw balanceUsd from status overview; Studio Billing uses /motion-api/account/summary.
       const redactedBilling = billing

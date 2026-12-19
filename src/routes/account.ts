@@ -10,7 +10,11 @@ import { sessionCacheKey } from '../auth/session.ts';
 import type { AuthKeyValueCache, AuthStore } from '../auth/store.ts';
 import { isCloudError } from '../contracts/errors.ts';
 import type { AppConfig } from '../infra/config.ts';
-import { gatewayCallContextFromAuth, type PlatformModelGateway } from '../services/model-gateway.ts';
+import {
+  gatewayCallContextFromAuth,
+  loadMediaCatalogWithBilling,
+  type PlatformModelGateway,
+} from '../services/model-gateway.ts';
 import { modelCatalogCacheKey } from '../services/opendesign-adapter.ts';
 
 export interface AccountRoutesDeps {
@@ -36,14 +40,13 @@ export function createAccountRoutes(deps: AccountRoutesDeps): Hono<AuthEnv> {
       const auth = getAuthContext(c);
       const refresh = c.req.query('refresh') === 'true';
       const gatewayCtx = gatewayCallContextFromAuth(auth, { signal: c.req.raw.signal });
+      const catalog = loadMediaCatalogWithBilling(deps.gateway, gatewayCtx, { refresh, includeQuota: true });
       const [user, activeWorkspace, workspaces, billing, availableModels] = await Promise.all([
         deps.authStore.findUserById(auth.userId),
         deps.authStore.findWorkspaceById(auth.workspaceId),
         deps.authStore.listUserWorkspaces(auth.userId),
-        deps.gateway.getBillingSummary
-          ? deps.gateway.getBillingSummary(gatewayCtx, { refresh, includeQuota: true })
-          : Promise.resolve(null),
-        deps.gateway.listMediaModels(gatewayCtx, { refresh }).catch(() => null),
+        catalog.billing,
+        catalog.models.catch(() => null),
       ]);
 
       return c.json({
