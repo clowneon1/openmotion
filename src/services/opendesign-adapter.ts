@@ -985,7 +985,9 @@ export class OpenDesignModelGateway implements PlatformModelGateway {
 
     let asrScope: 'media' | 'internal' = 'internal';
     try {
-      if (new URL(this.asrUrl).pathname.startsWith('/api/v1/media/')) {
+      const parsedAsr = new URL(this.asrUrl);
+      const parsedApi = new URL(this.apiUrl);
+      if (parsedAsr.origin === parsedApi.origin && parsedAsr.pathname.startsWith('/api/v1/media/')) {
         asrScope = 'media';
       }
     } catch {

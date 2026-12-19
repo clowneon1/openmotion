@@ -1418,6 +1418,12 @@ describe('Hono Routes: /motion-api/models/* & /motion-api/account/*', () => {
     const linkModels = await gateway.listLinkModels(ctx);
     assert.equal(linkModels.length, 1);
 
+    // Presigned storage PUT must remain strictly credential-free.
+    const presignedPut = seen.find((entry) => entry.url.includes('storage.example.test/put'));
+    assert.ok(presignedPut);
+    assert.equal(presignedPut.token, null);
+    assert.equal(presignedPut.auth, null);
+
     // Every /api/v1/media/* request must use the scoped media token and never Authorization: Bearer.
     const mediaRequests = seen.filter((entry) => entry.url.includes('/api/v1/media/'));
     assert.equal(mediaRequests.length, 6);
@@ -1461,6 +1467,30 @@ describe('Hono Routes: /motion-api/models/* & /motion-api/account/*', () => {
   });
 
   it('falls back to OPENDESIGN_INTERNAL_API_TOKEN and OPENDESIGN_S2S_API_KEY when OPENDESIGN_MEDIA_INTERNAL_TOKEN is unset, and fails safely in media-only mode', async () => {
+    // OPENDESIGN_INTERNAL_API_TOKEN-only fallback (when OPENDESIGN_MEDIA_INTERNAL_TOKEN is unset).
+    const seenInternalFallback: Array<{ url: string; token: string | null }> = [];
+    const internalFallbackConfig = makeGatewayConfig({
+      MODEL_GATEWAY_MODE: 'opendesign',
+      OPENDESIGN_API_URL: 'https://amr-api.example.test',
+      OPENDESIGN_LINK_URL: 'https://amr-link.example.test',
+      OPENDESIGN_MEDIA_INTERNAL_TOKEN: undefined,
+      OPENDESIGN_INTERNAL_API_TOKEN: 'internal-only-fallback-token',
+      OPENDESIGN_S2S_API_KEY: 'legacy-s2s-ignored-token',
+    });
+    const internalFallbackGateway = createPlatformModelGateway(internalFallbackConfig, {
+      opendesign: {
+        fetcher: async (input, init) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          seenInternalFallback.push({ url, token: new Headers(init?.headers).get('x-internal-token') });
+          return Response.json({ models: [] });
+        },
+      },
+    });
+    await internalFallbackGateway.listMediaModels({ workspaceId: 'ws-internal-only' });
+    assert.equal(seenInternalFallback.length, 1);
+    assert.equal(seenInternalFallback[0].token, 'internal-only-fallback-token');
+
+    // Legacy OPENDESIGN_S2S_API_KEY-only fallback (when both newer tokens are unset).
     const seenFallback: Array<{ url: string; token: string | null }> = [];
     const fallbackConfig = makeGatewayConfig({
       MODEL_GATEWAY_MODE: 'opendesign',
@@ -1571,7 +1601,37 @@ describe('Hono Routes: /motion-api/models/* & /motion-api/account/*', () => {
         ),
       (error: unknown) => error instanceof GatewayError && error.code === 'unauthorized',
     );
-    assert.equal(seenMediaOnly.length, 1, 'media-only mode must not fire HTTP requests for billing, link, or non-media ASR endpoints');
+    // Foreign-origin URL with /api/v1/media/ path must NOT receive mediaToken; fails closed without outbound call.
+    const foreignOriginAsrGateway = createPlatformModelGateway(
+      makeGatewayConfig({
+        WORKER_ROLE: 'media',
+        MODEL_GATEWAY_MODE: 'opendesign',
+        OPENDESIGN_API_URL: 'https://amr-api.example.test',
+        OPENDESIGN_LINK_URL: 'https://amr-link.example.test',
+        OPENDESIGN_ASR_URL: 'https://foreign-asr.example.test/api/v1/media/audio/transcriptions',
+        OPENDESIGN_MEDIA_INTERNAL_TOKEN: 'media-only-scoped-token',
+        OPENDESIGN_INTERNAL_API_TOKEN: undefined,
+        OPENDESIGN_S2S_API_KEY: undefined,
+      }),
+      {
+        opendesign: {
+          fetcher: async (input, init) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+            seenMediaOnly.push({ url, token: new Headers(init?.headers).get('x-internal-token') });
+            return Response.json({ text: 'should not be called' });
+          },
+        },
+      },
+    ) as OpenDesignModelGateway;
+    await assert.rejects(
+      () =>
+        foreignOriginAsrGateway.transcribeAudio(
+          { workspaceId: 'ws-media-only' },
+          { audioWav: generateDeterministicWav('asr-foreign') },
+        ),
+      (error: unknown) => error instanceof GatewayError && error.code === 'unauthorized',
+    );
+    assert.equal(seenMediaOnly.length, 1, 'media-only mode must not fire HTTP requests for billing, link, non-media, or foreign-origin ASR endpoints');
     assert.equal(amrIdentityClientFromAppConfig(mediaOnlyConfig), undefined);
   });
 });
