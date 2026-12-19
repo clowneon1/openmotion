@@ -72,7 +72,6 @@ export const {
   SESSION_COOKIE_NAME,
   OIDC_TX_COOKIE_NAME,
   ONETAP_CTX_COOKIE_NAME,
-  ONETAP_CTX_COOKIE_PREFIX,
   DESKTOP_OIDC_CTX_COOKIE_NAME,
   oneTapChallengeCookieName,
 } = authCookies({ AUTH_COOKIE_PREFIX: 'om_' });
@@ -158,7 +157,7 @@ export function serializeCookie(
   return parts.join('; ');
 }
 
-export function clearCookie(name: string, secure: boolean, path = '/'): string {
+function clearCookie(name: string, secure: boolean, path = '/'): string {
   const parts = [
     `${name}=`,
     `Path=${path}`,
