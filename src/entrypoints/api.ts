@@ -80,6 +80,9 @@ import {
   createRedisAuthCache,
   getAuthContext,
   oidcConfigFromAppConfig,
+  parseCookies,
+  readBrowserSession,
+  sessionCookieName,
   type AuthEnv,
   type AuthKeyValueCache,
   type AuthMiddlewareDeps,
@@ -3374,7 +3377,10 @@ export function createApiApp(deps: CreateApiAppDeps): {
     if (isPublicCatalogRead && config.AUTH_MODE === 'oidc') {
       const hasAuthHeader = c.req.header('authorization') !== undefined;
       const cookieHeader = c.req.header('cookie') ?? '';
-      const hasSessionCookie = /(?:^|;\s*)om_session=/.test(cookieHeader);
+      const cookies = parseCookies(cookieHeader);
+      const hasSessionCookie =
+        Object.hasOwn(cookies, sessionCookieName(config)) ||
+        Boolean(readBrowserSession(config, cookies));
       if (!hasAuthHeader && !hasSessionCookie) {
         return next();
       }

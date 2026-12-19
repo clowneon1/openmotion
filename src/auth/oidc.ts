@@ -19,7 +19,7 @@ import {
 import { isUuid } from '../../shared/project-validation.ts';
 import type { AuthContext, PatScope } from '../contracts/auth.ts';
 import { CloudError } from '../contracts/errors.ts';
-import type { AppConfig, OidcTrustedHost } from '../infra/config.ts';
+import { motionMountPath, type AppConfig, type OidcTrustedHost } from '../infra/config.ts';
 import type { AmrIdentityClient } from './amr-identity.ts';
 import {
   assertSafeReturnTo,
@@ -75,6 +75,7 @@ export interface OidcClientConfig {
   clientId: string;
   clientSecret?: string;
   callbackUrl: string;
+  serviceBase?: string;
   postLogoutRedirectUri?: string;
   transactionNamespace?: string;
   scopes: string;
@@ -95,11 +96,15 @@ export function oidcConfigFromAppConfig(config: AppConfig, host?: OidcTrustedHos
     });
   }
   const baseOrigin = config.APP_PUBLIC_ORIGIN.replace(/\/$/, '');
+  const base = config.MOTION_PUBLIC_BASE_PATH;
   return {
     issuer: config.OIDC_ISSUER.replace(/\/$/, ''),
     clientId: host?.clientId ?? config.OIDC_CLIENT_ID,
     clientSecret: host ? host.clientSecret : config.OIDC_CLIENT_SECRET,
-    callbackUrl: host?.callbackUrl ?? config.OIDC_CALLBACK_URL ?? `${baseOrigin}/auth/callback`,
+    callbackUrl: host?.callbackUrl ?? (base
+      ? `${baseOrigin}${base}/auth/callback`
+      : config.OIDC_CALLBACK_URL ?? `${baseOrigin}/auth/callback`),
+    ...(base && { serviceBase: base, postLogoutRedirectUri: baseOrigin + (motionMountPath(base) || '/') }),
     ...(host ? {
       postLogoutRedirectUri: host.postLogoutRedirectUri,
       transactionNamespace: sha256Hex(JSON.stringify([host.origin, host.clientId, host.callbackUrl])),
@@ -132,7 +137,7 @@ interface OidcTransactionRecord {
   createdAt: number;
 }
 
-const OIDC_TX_TTL_SEC = 600; // 10 minutes
+export const OIDC_TX_TTL_SEC = 600; // 10 minutes
 
 export function oidcTxCacheKey(state: string): string {
   return `om:oidc:tx:${state}`;
@@ -297,7 +302,7 @@ export class OidcService {
     const txRecord: OidcTransactionRecord = {
       nonce,
       codeVerifier,
-      returnTo: assertSafeReturnTo(returnTo),
+      returnTo: assertSafeReturnTo(returnTo, this.cfg.serviceBase),
       txSecretHash: sha256Hex(txCookieValue),
       createdAt: Date.now(),
     };
@@ -340,9 +345,9 @@ export class OidcService {
    * - Always consumes the single-use `state` transaction in cache so it cannot be replayed.
    * - Rejects non-cancellation errors and mismatched RFC 9207 `iss` values with 401 `UNAUTHORIZED`.
    * - Honors `tx.returnTo` (with `verified: true`) only when the single-use `state` and
-   *   `om_oidc_tx` cookie binding match.
+   *   transaction cookie binding match.
    * - When a known cancellation error arrives with an expired, already-consumed, missing, or
-   *   cross-tab-overwritten transaction, falls back safely to `{ returnTo: '/', verified: false }`
+   *   cross-tab-overwritten transaction, falls back to the configured home with verified=false
    *   without trusting any caller-controlled redirect target or creating a session.
    */
   async resolveCancelledCallback(input: {
@@ -370,22 +375,23 @@ export class OidcService {
       }
     }
 
+    const fallback = motionMountPath(this.cfg.serviceBase ?? '') || '/';
     if (!rawTx || !input.txCookieValue) {
-      return { returnTo: '/', verified: false };
+      return { returnTo: fallback, verified: false };
     }
 
     let tx: OidcTransactionRecord;
     try {
       tx = JSON.parse(rawTx) as OidcTransactionRecord;
     } catch {
-      return { returnTo: '/', verified: false };
+      return { returnTo: fallback, verified: false };
     }
 
     if (!timingSafeStringEqual(sha256Hex(input.txCookieValue), tx.txSecretHash)) {
-      return { returnTo: '/', verified: false };
+      return { returnTo: fallback, verified: false };
     }
 
-    return { returnTo: assertSafeReturnTo(tx.returnTo), verified: true };
+    return { returnTo: assertSafeReturnTo(tx.returnTo, this.cfg.serviceBase), verified: true };
   }
 
   async completeCallback(
@@ -534,7 +540,8 @@ export class OidcService {
         ? payload.motion_session_proof.trim()
         : null;
 
-    return { membership, isNewUser: !existedBefore, returnTo: tx.returnTo, oneTapVerified, idToken: tokenJson.id_token, motionSessionProof };
+    const returnTo = this.cfg.serviceBase ? assertSafeReturnTo(tx.returnTo, this.cfg.serviceBase) : tx.returnTo;
+    return { membership, isNewUser: !existedBefore, returnTo, oneTapVerified, idToken: tokenJson.id_token, motionSessionProof };
   }
 
   /**

@@ -1,3 +1,4 @@
+import type { AppConfig } from '../infra/config.ts';
 import { createHmac } from 'node:crypto';
 import { ONE_TAP_CHALLENGE_TTL_SEC } from '../../shared/one-tap-diagnostics.ts';
 import type { AuthContext, AuthMode } from '../contracts/auth.ts';
@@ -11,19 +12,70 @@ import {
   type AuthStore,
 } from './store.ts';
 
-export const SESSION_COOKIE_NAME = 'om_session';
-export const OIDC_TX_COOKIE_NAME = 'om_oidc_tx';
-export const ONETAP_CTX_COOKIE_NAME = 'om_onetap_ctx';
-export const ONETAP_CTX_COOKIE_PREFIX = 'om_onetap_ctx_';
 // Match the AMR internal One Tap challenge lifetime (AMR #1447).
 export const ONETAP_CTX_TTL_SEC = ONE_TAP_CHALLENGE_TTL_SEC;
-export const DESKTOP_OIDC_CTX_COOKIE_NAME = 'om_desktop_oidc_ctx';
 export const DEFAULT_SESSION_TTL_SEC = 7 * 24 * 60 * 60; // 7 days
 const SESSION_CACHE_TTL_SEC = 60;
 
-export function oneTapChallengeCookieName(challengeId: string): string {
-  return `${ONETAP_CTX_COOKIE_PREFIX}${sha256Hex(challengeId).slice(0, 16)}`;
+export function sessionCookieName(config: Pick<AppConfig, 'AUTH_COOKIE_PREFIX'>): string {
+  return `${config.AUTH_COOKIE_PREFIX}session`;
 }
+
+type BrowserConfig = Pick<AppConfig, 'AUTH_COOKIE_PREFIX' | 'MOTION_PUBLIC_BASE_PATH'>;
+
+export function signInBinding(config: BrowserConfig, cookies: Record<string, string>): string {
+  const intent = cookies[config.AUTH_COOKIE_PREFIX + 'oidc_intent'] ?? '';
+  const explicit = cookies[sessionCookieName(config)] ?? '';
+  return sha256Hex(JSON.stringify([intent, explicit]));
+}
+
+// Late silent responses must never overwrite the interactive session. After a switch or
+// logout the browser looks up a different suffix, even if responses arrive out of order.
+export function silentSessionName(config: BrowserConfig, cookies: Record<string, string>): string {
+  return config.AUTH_COOKIE_PREFIX + 'sso_session_' + signInBinding(config, cookies).slice(0, 16);
+}
+
+export function readBrowserSession(config: BrowserConfig, cookies: Record<string, string>) {
+  if (config.MOTION_PUBLIC_BASE_PATH) {
+    const silent = cookies[silentSessionName(config, cookies)];
+    if (silent) return silent;
+  }
+  return cookies[sessionCookieName(config)];
+}
+
+export function authCookies(config: Pick<AppConfig, 'AUTH_COOKIE_PREFIX' | 'AUTH_COOKIE_PATH'>) {
+  const { AUTH_COOKIE_PREFIX: prefix, AUTH_COOKIE_PATH: path } = config;
+  const challengePrefix = `${prefix}onetap_ctx_`;
+  return {
+    SESSION_COOKIE_NAME: sessionCookieName(config),
+    OIDC_INTENT_COOKIE_NAME: `${prefix}oidc_intent`,
+    OIDC_TX_COOKIE_NAME: `${prefix}oidc_tx`,
+    ONETAP_CTX_COOKIE_NAME: `${prefix}onetap_ctx`,
+    ONETAP_CTX_COOKIE_PREFIX: challengePrefix,
+    DESKTOP_OIDC_CTX_COOKIE_NAME: `${prefix}desktop_oidc_ctx`,
+    AUTH_ATTR_COOKIE_NAME: `${prefix}auth_attr`,
+    oneTapChallengeCookieName: (id: string) => challengePrefix + sha256Hex(id).slice(0, 16),
+    silentSignInCookieName: (state: string) =>
+      `${prefix}oidc_silent_${sha256Hex(state).slice(0, 16)}`,
+    serializeCookie: (
+      name: string,
+      value: string,
+      options: Parameters<typeof serializeCookie>[2],
+    ) => serializeCookie(name, value, { ...options, path: path ?? options.path }),
+    clearCookie: (name: string, secure: boolean, legacyPath: string) =>
+      clearCookie(name, secure, path ?? legacyPath),
+  };
+}
+
+// Compatibility exports for callers using the original deployment defaults.
+export const {
+  SESSION_COOKIE_NAME,
+  OIDC_TX_COOKIE_NAME,
+  ONETAP_CTX_COOKIE_NAME,
+  ONETAP_CTX_COOKIE_PREFIX,
+  DESKTOP_OIDC_CTX_COOKIE_NAME,
+  oneTapChallengeCookieName,
+} = authCookies({ AUTH_COOKIE_PREFIX: 'om_' });
 
 export function oneTapRevokedBindingCacheKey(bindingHash: string): string {
   return `om:onetap:revoked-binding:${bindingHash}`;
@@ -343,7 +395,7 @@ export function isMutatingMethod(method: string): boolean {
  * Requires `Origin` to match the configured browser origin exactly (never `'null'` or foreign origin).
  * If `Origin` is omitted by a browser, falls back to `Sec-Fetch-Site: same-origin` or matching `Referer`.
  */
-export function verifyCsrfOrigin(request: Request, publicOrigin: string): boolean {
+export function verifyCsrfOrigin(request: Request, publicOrigin: string, strict = false): boolean {
   let expectedOrigin: string;
   try {
     expectedOrigin = new URL(publicOrigin).origin;
@@ -352,6 +404,10 @@ export function verifyCsrfOrigin(request: Request, publicOrigin: string): boolea
   }
 
   const originHeader = request.headers.get('origin');
+  if (strict) {
+    const site = request.headers.get('sec-fetch-site');
+    return originHeader === expectedOrigin && (site === null || site === 'same-origin');
+  }
   if (originHeader !== null) {
     const trimmed = originHeader.trim();
     if (!trimmed || trimmed.toLowerCase() === 'null') return false;

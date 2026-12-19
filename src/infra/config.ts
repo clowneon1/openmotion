@@ -94,7 +94,7 @@ function validateOidcTrustedHosts(config: AppConfig): void {
       entry.origin !== origin.origin || origin.protocol !== 'https:' || origin.hostname.endsWith('.') ||
       seen.has(origin.hostname) || redirected.includes(origin.host) ||
       (!origin.port && redirected.includes(`${origin.host}:443`)) ||
-      entry.callbackUrl !== `${origin.origin}/auth/callback` ||
+      entry.callbackUrl !== `${origin.origin}${config.MOTION_PUBLIC_BASE_PATH}/auth/callback` ||
       logout.origin !== origin.origin ||
       entry.postLogoutRedirectUri !== `${logout.origin}${logout.pathname}` ||
       entry.cookieDomain !== null
@@ -110,9 +110,36 @@ function validateOidcTrustedHosts(config: AppConfig): void {
   }
 }
 
+// The gateway strips the service prefix. Navigation and cookies live one level above /_svc.
+export function motionMountPath(base: string): string {
+  return base.replace(/\/_svc$/, '');
+}
+
+function normalizePublicBasePath(value: string | undefined): string {
+  const path = (value ?? '').trim().replace(/\/+$/, '');
+  if (!path) return '';
+  const normalized = path.startsWith('/') ? path : '/' + path;
+  if (!/^(?:\/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)+$/.test(normalized)) {
+    throw new Error('INVALID_CONFIG: MOTION_PUBLIC_BASE_PATH must be a local path');
+  }
+  return normalized;
+}
+
 const rawConfigSchema = z.object({
   // Core service
   APP_PUBLIC_ORIGIN: z.string().url().default('http://127.0.0.1:4173'),
+  MOTION_PUBLIC_BASE_PATH: z.string().optional().transform(normalizePublicBasePath),
+  AUTH_COOKIE_PREFIX: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z0-9_-]+$/)
+    .default('om_'),
+  // Standalone deployments retain their narrower transaction and desktop paths.
+  AUTH_COOKIE_PATH: z
+    .string()
+    .trim()
+    .regex(/^(?:\/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)+\/?$|^\/$/)
+    .optional(),
   APP_REDIRECT_FROM_HOSTS: optionalNonEmptyString,
   PREVIEW_PUBLIC_ORIGIN: optionalUrl,
   GAME_PLAY_PUBLIC_ORIGIN: optionalUrl,
@@ -245,6 +272,9 @@ export function parseConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 
   const config: AppConfig = {
     ...parsed.data,
+    ...(parsed.data.MOTION_PUBLIC_BASE_PATH && !parsed.data.AUTH_COOKIE_PATH
+      ? { AUTH_COOKIE_PATH: motionMountPath(parsed.data.MOTION_PUBLIC_BASE_PATH) || '/' }
+      : {}),
     OPENDESIGN_CONSOLE_URL:
       parsed.data.OPENDESIGN_CONSOLE_URL ??
       deriveOpenDesignConsoleUrlFromOrigin(parsed.data.APP_PUBLIC_ORIGIN),

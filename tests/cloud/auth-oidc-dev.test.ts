@@ -8,7 +8,9 @@ import {
   PAT_SCOPES,
   hasScope,
 } from '../../src/contracts/auth.ts';
-import { parseConfig, type AppConfig } from '../../src/infra/config.ts';
+import {
+  makeConfig, makeVelaConfig, signHs256Jwt, VELA_CLIENT_ID, VELA_CLIENT_SECRET, VELA_ISSUER,
+} from './oidc.fixture.ts';
 import {
   InMemoryAuthCache,
   InMemoryAuthStore,
@@ -37,23 +39,6 @@ import {
 // ---------------------------------------------------------------------------
 // Test Config & Ephemeral RSA Keypair Helpers (Zero Static Keys on Disk!)
 // ---------------------------------------------------------------------------
-
-function makeConfig(overrides: Record<string, string | undefined> = {}): AppConfig {
-  return parseConfig({
-    NODE_ENV: 'test',
-    WORKER_ROLE: 'api',
-    APP_PUBLIC_ORIGIN: 'https://motion.example.test',
-    AUTH_MODE: 'oidc',
-    OIDC_ISSUER: 'https://idp.example.test',
-    OIDC_CLIENT_ID: 'openmotion-cloud-client',
-    OIDC_CLIENT_SECRET: 'ephemeral-test-client-secret',
-    SESSION_SECRET: '0'.repeat(32),
-    MODEL_GATEWAY_MODE: 'mock',
-    DATABASE_URL: 'postgres://postgres:postgres@127.0.0.1:5432/openmotion',
-    REDIS_URL: 'redis://127.0.0.1:6379',
-    ...overrides,
-  });
-}
 
 async function createEphemeralOidcFixture() {
   const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -531,6 +516,7 @@ describe('AUTH_MODE=oidc Authorization Code + PKCE, Browser Sessions, CSRF & JWK
     assert.equal(endSessionRequests.length, 1);
     assert.equal(endSessionRequests[0]!.searchParams.get('id_token_hint'), idToken1);
     assert.equal(endSessionRequests[0]!.searchParams.get('client_id'), 'openmotion-web');
+    assert.equal(endSessionRequests[0]!.searchParams.has('post_logout_redirect_uri'), false);
     assert.equal(await cache.get(oidcEndSessionOnLogoutCacheKey(session1)), null);
 
     // 3. Upstream end-session failure does NOT fail local logout or return a broken browser redirect.
@@ -973,32 +959,6 @@ describe('OAuth 2.1 Proxy & Delegated Modes (RFC 9728, RFC 8414, DCR, PKCE S256,
 });
 
 describe('AUTH_MODE=oidc HS256 ID Token Interop (OpenDesign / Vela Better Auth) & Security Guards', () => {
-  const VELA_ISSUER = 'https://amr-api.open-design.ai/api/auth';
-  const VELA_CLIENT_ID = 'openmotion-first-party';
-  const VELA_CLIENT_SECRET = 'vela-hs256-client-secret-minimum-32-chars';
-
-  async function signHs256Jwt(
-    claims: Record<string, unknown>,
-    options: { secret?: string; issuer?: string; audience?: string } = {},
-  ): Promise<string> {
-    return new SignJWT(claims)
-      .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
-      .setIssuedAt()
-      .setIssuer(options.issuer ?? VELA_ISSUER)
-      .setAudience(options.audience ?? VELA_CLIENT_ID)
-      .setExpirationTime('1h')
-      .sign(new TextEncoder().encode(options.secret ?? VELA_CLIENT_SECRET));
-  }
-
-  function makeVelaConfig(overrides: Record<string, string | undefined> = {}): AppConfig {
-    return makeConfig({
-      OIDC_ISSUER: VELA_ISSUER,
-      OIDC_CLIENT_ID: VELA_CLIENT_ID,
-      OIDC_CLIENT_SECRET: VELA_CLIENT_SECRET,
-      ...overrides,
-    });
-  }
-
   it('completes OIDC Auth Code + PKCE using dynamic discovery without jwks_uri and verifies HS256 id_token with RFC 9207 iss', async () => {
     const config = makeVelaConfig();
     const store = new InMemoryAuthStore();
