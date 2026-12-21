@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { mediaBytes } from './media-fixtures.ts';
 import assert from 'node:assert/strict';
 import { access, chmod, mkdir, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
@@ -24,6 +24,7 @@ import { AssetLibrary } from '../gateway/asset-library.ts';
 import { Phase1Service } from '../phase1.ts';
 import { pluginRoot } from '../hyperframes.ts';
 import type { Fetcher } from '../gateway/network.ts';
+import type { AccountSummary, DirectoryModel } from '../shared/provider-directory.ts';
 import { providerRegistry, mediaProviders, registeredProvider } from '../shared/provider-registry.ts';
 import { providerAdapters } from '../gateway/providers.ts';
 import { transport } from './http.ts';
@@ -953,6 +954,395 @@ test('concurrent billing reads keep the latest plan and sync newly entitled acco
   assert((await account.models()).some(model => model.id === 'account:new-plus-image'));
 }));
 
+const snapshotFile = 'catalog-snapshot.json';
+const fixtureKeyId = 'fixture-control-key-id';
+const videoByPlan = {
+  free: ['happywan_lite'],
+  go: ['happywan_lite'],
+  plus: ['kling-v3', 'seedance-2.0'],
+  pro: ['kling-v3', 'seedance-2.0', 'veo-3.1'],
+};
+type CatalogPlan = keyof typeof videoByPlan;
+
+async function readAccountJson(account: OpenDesignAccount, file: string) {
+  return JSON.parse(await readFile(path.join(account.root, file), 'utf8'));
+}
+
+function accountCatalogFixture(t: TestContext, directory: string, initialPlan: CatalogPlan) {
+  let billingTier: string = initialPlan, denied = false;
+  let beforeMedia: () => Promise<void> = async () => {};
+  const calls = { billing: 0, model: 0, media: 0, logout: 0 };
+  const open = (workspace = directory) => {
+    const account = new OpenDesignAccount(workspace, { binary, run: async args => {
+      switch (args[0]) {
+        case 'billing':
+          assert.deepEqual(args, ['billing', 'summary', '--format', 'json']);
+          calls.billing++;
+          if (denied) throw new AccountRequestError('API request failed with status 401: invalid_api_key');
+          return JSON.stringify({ membershipTier: billingTier, balanceUsd: '4.00' });
+        case 'model':
+          assert.deepEqual(args, ['model', 'list', '--all', '--format', 'json']);
+          calls.model++;
+          return JSON.stringify({ source: 'remote', data: [{ id: 'language-one', label: 'Language One' }] });
+        case 'media': {
+          assert.deepEqual(args, ['media', 'models', '--json']);
+          calls.media++;
+          const plan = billingTier.trim().toLowerCase() as CatalogPlan;
+          await beforeMedia();
+          return JSON.stringify({ models: videoByPlan[plan].map(model => ({ model, kind: 'video' })) });
+        }
+        case 'logout':
+          assert.deepEqual(args, ['logout', '--json']);
+          calls.logout++;
+          return JSON.stringify({ ok: true, revocationPending: false });
+        default:
+          assert.fail(`Unexpected connector command ${args.join(' ')}`);
+      }
+    } });
+    t.after(() => account.close());
+    return account;
+  };
+  return {
+    open, calls,
+    setPlan: (tier: string) => { billingTier = tier; },
+    denyBilling: (value: boolean) => { denied = value; },
+    beforeMedia: (action: () => Promise<void>) => { beforeMedia = action; },
+  };
+}
+
+// Observe completion of the automatic summary at the end of authorization without replacing its behavior.
+function loginRefresh(t: TestContext, account: OpenDesignAccount) {
+  const finished = Promise.withResolvers<AccountSummary>();
+  const summary = account.summary.bind(account);
+  const observer = t.mock.method(account, 'summary', (refresh = false) => {
+    const result = summary(refresh);
+    if (refresh) {
+      observer.mock.restore();
+      finished.resolve(result);
+    }
+    return result;
+  });
+  return finished.promise;
+}
+
+async function signInWithCatalog(t: TestContext, account: OpenDesignAccount) {
+  const finished = loginRefresh(t, account);
+  await signIn(account);
+  const summary = await finished;
+  assert.equal(summary.state, 'signed-in');
+  return summary;
+}
+
+function videoModelIds(models: DirectoryModel[]) {
+  return models.filter(model => model.kind === 'video').map(model => model.id);
+}
+
+async function assertCatalog(account: OpenDesignAccount, plan: CatalogPlan, keyId = fixtureKeyId) {
+  const persisted = await readAccountJson(account, 'models.json');
+  assert(Array.isArray(persisted), '0.2.1 readers require models.json to be an array');
+  const videos = videoByPlan[plan].map(model => ({
+    id: 'account:' + model, provider: 'account', modelId: model, label: model,
+    kind: 'video', enabled: true, source: 'live', mode: 'text-to-video',
+  }));
+  assert.deepEqual(persisted, [
+    { id: 'account:language-one', provider: 'account', modelId: 'language-one', label: 'Language One', kind: 'text', enabled: true, source: 'live' },
+    ...videos,
+  ]);
+  assert.deepEqual(videoModelIds(await account.models()), videos.map(model => model.id));
+  const { id: identity } = await readAccountJson(account, 'session.json');
+  assert.equal(typeof identity, 'string');
+  assert.deepEqual(await readAccountJson(account, snapshotFile), {
+    version: 1, identity, keyId, plan, mediaEntitlement: plan === 'free' || plan === 'go' ? 'not-included' : 'included',
+  });
+}
+
+function assertCatalogReads(remote: ReturnType<typeof accountCatalogFixture>, count: number) {
+  assert.deepEqual([remote.calls.model, remote.calls.media], [count, count], 'language and media catalogue requests');
+}
+
+for (const initial of ['free', 'go'] as const) {
+  test(`OPEND-7596 cold start upgrades ${initial} catalogue to Plus`, t => fixture(async store => {
+    const remote = accountCatalogFixture(t, store.directory, initial);
+    const original = remote.open();
+    await signInWithCatalog(t, original);
+    await assertCatalog(original, initial);
+    assertCatalogReads(remote, 1);
+    original.close();
+
+    remote.setPlan(' Plus ');
+    const restarted = remote.open();
+    assert.equal((await restarted.summary()).plan, undefined);
+    assert.deepEqual(videoModelIds(await restarted.models()), ['account:happywan_lite']);
+    assert.equal((await restarted.summary(true)).plan, 'Plus');
+    await assertCatalog(restarted, 'plus');
+    assertCatalogReads(remote, 2);
+    // The persisted lowercase plan must compare equal to a differently formatted billing tier.
+    remote.setPlan(' pLuS ');
+    assert.equal((await restarted.summary(true)).plan, 'pLuS');
+    await assertCatalog(restarted, 'plus');
+    assertCatalogReads(remote, 2);
+  }, false));
+
+  test(`OPEND-7596 same session upgrades ${initial} to Plus`, t => fixture(async store => {
+    const remote = accountCatalogFixture(t, store.directory, initial);
+    const account = remote.open();
+    await signInWithCatalog(t, account);
+    assert.equal((await account.summary()).plan, initial);
+    await assertCatalog(account, initial);
+    remote.setPlan('plus');
+    assert.equal((await account.summary(true)).plan, 'plus');
+    await assertCatalog(account, 'plus');
+    assertCatalogReads(remote, 2);
+  }, false));
+}
+
+for (const [from, to, cold] of [
+  ['plus', 'pro', false], ['plus', 'free', false], ['plus', 'free', true], ['free', 'free', true],
+] as const) {
+  test(`OPEND-7596 ${cold ? 'cold start' : 'same session'} reconciles ${from} to ${to}`, t => fixture(async store => {
+    const remote = accountCatalogFixture(t, store.directory, from);
+    const original = remote.open();
+    await signInWithCatalog(t, original);
+    await assertCatalog(original, from);
+    assertCatalogReads(remote, 1);
+    const account = cold ? remote.open() : original;
+    if (cold) {
+      original.close();
+      assert.equal((await account.summary()).plan, undefined);
+    }
+    remote.setPlan(to);
+    assert.equal((await account.summary(true)).plan, to);
+    await assertCatalog(account, to);
+    assertCatalogReads(remote, from === to ? 1 : 2);
+  }, false));
+}
+
+for (const mode of ['missing', 'invalid JSON', 'invalid schema'] as const) {
+  test(`OPEND-7596 paid cold start repairs ${mode} catalogue snapshot once`, t => fixture(async store => {
+    const remote = accountCatalogFixture(t, store.directory, 'free');
+    const original = remote.open();
+    await signInWithCatalog(t, original);
+    await assertCatalog(original, 'free');
+    original.close();
+    const snapshot = path.join(original.root, snapshotFile);
+    if (mode === 'missing') {
+      await rm(snapshot);
+      assert.deepEqual((await readdir(original.root)).sort(), ['credentials', 'models.json', 'session.json']);
+    } else if (mode === 'invalid JSON') {
+      await writeFile(snapshot, '{"version":1,');
+    } else {
+      const saved = await readAccountJson(original, snapshotFile);
+      // Keep the correct identity, key and version, so malformed fields are what make the snapshot untrustworthy.
+      await writeFile(snapshot, JSON.stringify({ ...saved, plan: { tier: 'plus' }, mediaEntitlement: 'included' }));
+    }
+    remote.setPlan('plus');
+    const restarted = remote.open();
+    assert.equal((await restarted.summary()).plan, undefined);
+    assert.deepEqual(videoModelIds(await restarted.models()), ['account:happywan_lite']);
+    assert.equal((await restarted.summary(true)).plan, 'plus');
+    await assertCatalog(restarted, 'plus');
+    assertCatalogReads(remote, 2);
+    assert.equal((await restarted.summary(true)).plan, 'plus');
+    restarted.close();
+    const stable = remote.open();
+    assert.equal((await stable.summary(true)).plan, 'plus');
+    await assertCatalog(stable, 'plus');
+    assertCatalogReads(remote, 2);
+  }, false));
+}
+
+for (const tiers of [['plus'], ['free', 'plus']] as const) {
+  test(`OPEND-7596 billing-only ${tiers.join(' to ')} leaves a never-synced account untouched`, t => fixture(async store => {
+    const account = new OpenDesignAccount(store.directory);
+    t.after(() => account.close());
+    const session = JSON.stringify({ id: 'billing-only-session' });
+    const config = JSON.stringify({ profiles: { prod: { apiUrl: 'https://amr-api.open-design.ai', user: { id: 'fixture' },
+      controlKey: 'fixture-control', controlKeyId: fixtureKeyId, runtimeKey: 'fixture-runtime' } } });
+    await mkdir(account.home, { recursive: true });
+    await writeFile(path.join(account.root, 'session.json'), session);
+    await writeFile(path.join(account.home, 'config.json'), config);
+    // The production billing route uses fetch and has no reason to invoke or install the connector.
+    const connector = t.mock.method(account, 'run', async () => { throw new Error('Unexpected connector request'); });
+    let reads = 0;
+    t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+      assert.equal(url, 'https://amr-api.open-design.ai/api/v1/billing/summary');
+      assert.equal(new Headers(init.headers).get('Authorization'), 'Bearer fixture-control');
+      return Response.json({ membershipTier: tiers[reads++], balanceUsd: '4.00' });
+    });
+    for (const tier of tiers) {
+      const result = await account.summary(true);
+      assert.equal(result.state, 'signed-in');
+      assert.equal(result.plan, tier);
+      assert.equal(result.balance, '4.00');
+      assert.deepEqual(videoModelIds(await account.models()), []);
+    }
+    assert.equal(reads, tiers.length);
+    assert.deepEqual(await readdir(account.home), ['config.json']);
+    assert.deepEqual((await readdir(account.root)).sort(), ['credentials', 'session.json']);
+    assert.equal(await readFile(path.join(account.root, 'session.json'), 'utf8'), session);
+    assert.equal(await readFile(path.join(account.home, 'config.json'), 'utf8'), config);
+    assert.deepEqual(connector.mock.calls.map(call => call.arguments), []);
+  }, false));
+}
+
+test('OPEND-7596 failed remote media refresh preserves both files and retries on the next summary', t => fixture(async store => {
+  const remote = accountCatalogFixture(t, store.directory, 'free');
+  const original = remote.open();
+  await signInWithCatalog(t, original);
+  await assertCatalog(original, 'free');
+  original.close();
+  const account = remote.open();
+  const files = ['models.json', snapshotFile].map(file => path.join(account.root, file));
+  const before = await Promise.all(files.map(file => readFile(file, 'utf8')));
+  remote.setPlan('plus');
+  remote.beforeMedia(async () => { throw new Error('Synthetic temporary network failure'); });
+  const failed = await account.summary(true);
+  assert.equal(failed.plan, 'plus');
+  assert.equal(failed.billingUnavailable, false);
+  assert.deepEqual(await Promise.all(files.map(file => readFile(file, 'utf8'))), before);
+  assert.deepEqual(videoModelIds(await account.models()), ['account:happywan_lite']);
+  assertCatalogReads(remote, 2);
+
+  remote.beforeMedia(async () => {});
+  assert.equal((await account.summary(true)).plan, 'plus');
+  await assertCatalog(account, 'plus');
+  assertCatalogReads(remote, 3);
+  await account.summary(true);
+  assertCatalogReads(remote, 3);
+}, false));
+
+test('OPEND-7596 concurrent summaries share an in-flight refresh for the same target plan', t => fixture(async store => {
+  const remote = accountCatalogFixture(t, store.directory, 'free');
+  const original = remote.open();
+  await signInWithCatalog(t, original);
+  await assertCatalog(original, 'free');
+  original.close();
+  const account = remote.open();
+  const mediaStarted = Promise.withResolvers<void>();
+  const releaseMedia = Promise.withResolvers<void>();
+  remote.setPlan('plus');
+  remote.beforeMedia(async () => { mediaStarted.resolve(); await releaseMedia.promise; });
+  const first = account.summary(true);
+  await mediaStarted.promise;
+
+  // Pass through real billing reads and observe reconciliation before the held connector call is released.
+  const billing = account as unknown as { readBilling: (...args: unknown[]) => Promise<void> };
+  const readBilling = billing.readBilling.bind(account);
+  const reconciled = Promise.withResolvers<void>();
+  let completedReads = 0;
+  t.mock.method(billing, 'readBilling', async (...args: unknown[]) => {
+    await readBilling(...args);
+    if (++completedReads === 3) reconciled.resolve();
+  });
+  const reads = [first, account.summary(true), account.summary(true), account.summary(true)];
+  let settled = 0;
+  const results = Promise.all(reads.map(read => read.then(result => { settled++; return result; })));
+  try {
+    await reconciled.promise;
+    assert.equal(settled, 0, 'all summaries wait for the catalogue publication');
+    assertCatalogReads(remote, 2);
+    await assertCatalog(account, 'free');
+  } finally {
+    releaseMedia.resolve();
+    await results;
+  }
+  assert.equal(completedReads, 3);
+  assert.deepEqual((await results).map(result => result.plan), ['plus', 'plus', 'plus', 'plus']);
+  await assertCatalog(account, 'plus');
+  assertCatalogReads(remote, 2);
+}, false));
+
+test('OPEND-7596 first Plus login and its automatic summary fetch the catalogue exactly once', t => fixture(async store => {
+  const remote = accountCatalogFixture(t, store.directory, 'plus');
+  const account = remote.open();
+  assert.equal((await signInWithCatalog(t, account)).plan, 'plus');
+  assert.equal(remote.calls.billing, 2, 'login billing and the summary at the end of authorization');
+  await assertCatalog(account, 'plus');
+  assertCatalogReads(remote, 1);
+  assert.equal((await account.summary(true)).plan, 'plus');
+  assertCatalogReads(remote, 1);
+}, false));
+
+test('OPEND-7596 reauthorization clears the previous snapshot and logout clears its replacement', t => fixture(async store => {
+  const remote = accountCatalogFixture(t, store.directory, 'free');
+  const account = remote.open();
+  await signInWithCatalog(t, account);
+  await assertCatalog(account, 'free');
+  const originalIdentity = await account.identity();
+  remote.denyBilling(true);
+  assert.equal((await account.summary(true)).state, 'reauth-required');
+  await assertCatalog(account, 'free');
+
+  remote.denyBilling(false);
+  remote.setPlan('plus');
+  await rm(path.join(account.home, 'authorize'));
+  const finished = loginRefresh(t, account);
+  await account.login();
+  await until(async () => Boolean((await account.summary()).authorizationUrl));
+  assert.equal(await account.identity(), undefined);
+  assert.deepEqual(await readAccountJson(account, 'session.json'), {});
+  assert.deepEqual(await readAccountJson(account, 'models.json'), []);
+  await assert.rejects(stat(path.join(account.root, snapshotFile)), { code: 'ENOENT' });
+  assertCatalogReads(remote, 1);
+  await writeFile(path.join(account.home, 'authorize'), 'yes');
+  assert.equal((await finished).plan, 'plus');
+  assert.notEqual(await account.identity(), originalIdentity);
+  await assertCatalog(account, 'plus');
+  assertCatalogReads(remote, 2);
+
+  assert.equal((await account.logout()).state, 'signed-out');
+  const restarted = remote.open();
+  assert.equal((await restarted.summary(true)).state, 'signed-out');
+  assert.deepEqual(await restarted.models(), []);
+  assert.deepEqual(await readAccountJson(restarted, 'session.json'), {});
+  assert.deepEqual(await readAccountJson(restarted, 'models.json'), []);
+  await assert.rejects(stat(path.join(restarted.root, snapshotFile)), { code: 'ENOENT' });
+  await assert.rejects(stat(path.join(restarted.home, 'config.json')), { code: 'ENOENT' });
+  assert.equal(remote.calls.logout, 1);
+  assertCatalogReads(remote, 2);
+}, false));
+
+test('OPEND-7596 cancelling authorization deletes a shared snapshot and blocks a late refresh from restoring it', t => fixture(async store => {
+  sharedAccount(t, path.join(store.directory, 'shared-account'));
+  const remote = accountCatalogFixture(t, store.directory, 'plus');
+  const account = remote.open(), other = remote.open(path.join(store.directory, 'other-workspace'));
+  const mediaStarted = Promise.withResolvers<void>();
+  const releaseMedia = Promise.withResolvers<void>();
+  const lateModels = Promise.withResolvers<DirectoryModel[]>();
+  const models = account.models.bind(account);
+  t.mock.method(account, 'models', (refresh = false) => {
+    const result = models(refresh);
+    if (refresh) lateModels.resolve(result);
+    return result;
+  });
+  remote.beforeMedia(async () => {
+    if (remote.calls.media === 1) { mediaStarted.resolve(); await releaseMedia.promise; }
+  });
+  await account.login();
+  await until(async () => Boolean((await account.summary()).authorizationUrl));
+  await writeFile(path.join(account.home, 'authorize'), 'yes');
+  await mediaStarted.promise;
+  try {
+    assert.equal((await account.summary()).syncing, true);
+    // The second workspace can publish while the workspace doing authorization waits for its connector.
+    assert.equal((await other.summary(true)).plan, 'plus');
+    await assertCatalog(other, 'plus');
+    assertCatalogReads(remote, 2);
+    assert.equal((await account.cancel()).state, 'signed-out');
+  } finally {
+    releaseMedia.resolve();
+    await lateModels.promise;
+  }
+  assert.deepEqual(await lateModels.promise, []);
+  const restarted = remote.open();
+  assert.equal((await restarted.summary(true)).state, 'signed-out');
+  assert.deepEqual(await restarted.models(), []);
+  assert.deepEqual(await readAccountJson(restarted, 'session.json'), {});
+  assert.deepEqual(await readAccountJson(restarted, 'models.json'), []);
+  await assert.rejects(stat(path.join(restarted.root, snapshotFile)), { code: 'ENOENT' });
+  assertCatalogReads(remote, 2);
+}, false));
+
 test('model overrides survive catalogue sync and reach generation with per-request precedence', () => fixture(async store => {
   const gateway = gatewayFor(store); gateway.options.detect = async () => [];
   const fetcher: Fetcher = async (url, init) => {
@@ -1275,6 +1665,50 @@ function sharedAccount(t: { after: (fn: () => void) => void }, directory: string
   t.after(() => { if (previous === undefined) delete process.env.MOTION_ACCOUNT_DIR; else process.env.MOTION_ACCOUNT_DIR = previous; });
 }
 
+for (const changed of ['controlKeyId', 'identity'] as const) {
+  for (const plan of ['plus', 'free'] as const) {
+    test(`OPEND-7596 shared workspace refreshes a mismatched ${changed} on ${plan}`, t => fixture(async store => {
+      sharedAccount(t, path.join(store.directory, 'shared-account'));
+      const remote = accountCatalogFixture(t, store.directory, 'plus');
+      const studio = remote.open(path.join(store.directory, 'studio-data'));
+      await signInWithCatalog(t, studio);
+      await assertCatalog(studio, 'plus');
+      const old = await readAccountJson(studio, snapshotFile);
+      const agent = remote.open(path.join(store.directory, 'agent-data'));
+      assert.equal(agent.root, studio.root);
+
+      const keyId = changed === 'controlKeyId' ? 'rotated-control-key-id' : fixtureKeyId;
+      const identity = changed === 'identity' ? 'replacement-session' : old.identity;
+      // Reproduce the on-disk handoff from the other workspace, changing exactly one snapshot binding.
+      if (changed === 'controlKeyId') {
+        const config = await readAccountJson(studio, 'credentials/config.json');
+        config.profiles.prod.controlKeyId = keyId;
+        await writeFile(path.join(studio.home, 'config.json'), JSON.stringify(config));
+      } else {
+        await writeFile(path.join(studio.root, 'session.json'), JSON.stringify({ id: identity }));
+      }
+      assert.deepEqual(await readAccountJson(agent, snapshotFile), old);
+      assert.equal(await agent.identity(), identity);
+      assert.equal((await agent.summary()).plan, undefined);
+      remote.setPlan(plan);
+      assert.equal((await agent.summary(true)).plan, plan);
+      const videos = videoByPlan[plan].map(model => 'account:' + model);
+      assert.deepEqual({
+        requests: [remote.calls.model, remote.calls.media],
+        returnedVideos: videoModelIds(await agent.models()),
+        savedVideos: videoModelIds(await readAccountJson(agent, 'models.json')),
+        snapshot: await readAccountJson(agent, snapshotFile),
+      }, {
+        requests: [2, 2], returnedVideos: videos, savedVideos: videos,
+        snapshot: { version: 1, identity, keyId, plan, mediaEntitlement: plan === 'plus' ? 'included' : 'not-included' },
+      });
+      await assertCatalog(agent, plan, keyId);
+      await agent.summary(true);
+      assertCatalogReads(remote, 2);
+    }, false));
+  }
+}
+
 test('workspaces with different data directories share one sign-in, catalogue and sign-out', t => fixture(async store => {
   await chmod(binary, 0o755);
   sharedAccount(t, path.join(store.directory, 'shared-account'));
@@ -1299,24 +1733,38 @@ test('a workspace sign-in from before the shared directory moves there once and 
   // Earlier releases kept the credentials, session and catalogue in each workspace.
   const legacy = async (directory: string) => {
     sharedAccount(t, path.join(directory, 'account'));
-    const account = new OpenDesignAccount(directory, { binary }); await signIn(account); const identity = await account.identity(); await account.close();
+    const account = new OpenDesignAccount(directory, { binary });
+    await signInWithCatalog(t, account);
+    const identity = await account.identity();
+    account.close();
     return identity;
   };
   const third = path.join(store.directory, 'third-data');
   const firstIdentity = await legacy(first);
   await legacy(second); await legacy(third);
+  const migratedFiles = ['session.json', 'models.json', snapshotFile];
+  const originalFiles = await Promise.all(migratedFiles.map(file => readFile(path.join(first, 'account', file), 'utf8')));
+  const originalSnapshot = JSON.parse(originalFiles[2]);
+  assert.deepEqual(originalSnapshot, { version: 1, identity: firstIdentity, keyId: fixtureKeyId, plan: 'pro', mediaEntitlement: 'included' });
   sharedAccount(t, shared);
   const moved = new OpenDesignAccount(first, { binary }); t.after(() => moved.close());
   assert.equal((await moved.summary()).state, 'signed-in');
   assert.equal(await moved.identity(), firstIdentity);
-  assert((await moved.models()).length > 0);
+  assert.deepEqual(videoModelIds(await moved.models()), ['account:fixture-video', 'account:fixture-i2v']);
+  assert.deepEqual(await Promise.all(migratedFiles.map(file => readFile(path.join(shared, file), 'utf8'))), originalFiles);
+  const run = moved.run.bind(moved);
+  const connector = t.mock.method(moved, 'run', run);
+  assert.equal((await moved.summary(true)).plan, 'pro');
+  assert.deepEqual(connector.mock.calls.map(call => call.arguments[0]), [['billing', 'summary', '--format', 'json']]);
   assert.equal((await stat(path.join(shared, 'credentials', 'config.json'))).mode & 0o777, 0o600);
-  for (const file of ['credentials/config.json', 'session.json', 'models.json']) await assert.rejects(stat(path.join(first, 'account', file)), { code: 'ENOENT' });
+  for (const file of ['credentials/config.json', ...migratedFiles]) await assert.rejects(stat(path.join(first, 'account', file)), { code: 'ENOENT' });
   // A second workspace finds the shared account signed in: it keeps that account and drops its own copy.
   const other = new OpenDesignAccount(second, { binary }); t.after(() => other.close());
   assert.equal((await other.summary()).state, 'signed-in');
   assert.equal(await other.identity(), firstIdentity);
   await assert.rejects(stat(path.join(second, 'account', 'credentials', 'config.json')), { code: 'ENOENT' });
+  await assert.rejects(stat(path.join(second, 'account', snapshotFile)), { code: 'ENOENT' });
+  assert.deepEqual(await readAccountJson(other, snapshotFile), originalSnapshot);
   await moved.logout();
   const restarted = new OpenDesignAccount(second, { binary }); t.after(() => restarted.close());
   assert.equal((await restarted.summary()).state, 'signed-out');
@@ -1324,12 +1772,15 @@ test('a workspace sign-in from before the shared directory moves there once and 
   const late = new OpenDesignAccount(third, { binary }); t.after(() => late.close());
   assert.equal((await late.summary()).state, 'signed-out');
   await assert.rejects(stat(path.join(third, 'account', 'credentials', 'config.json')), { code: 'ENOENT' });
+  await assert.rejects(stat(path.join(third, 'account', snapshotFile)), { code: 'ENOENT' });
+  await assert.rejects(stat(path.join(shared, snapshotFile)), { code: 'ENOENT' });
   // A workspace that signed in after that sign-out (with an earlier release) still brings its sign-in along.
   const fourth = path.join(store.directory, 'fourth-data');
   const fourthIdentity = await legacy(fourth); sharedAccount(t, shared);
   const newer = new OpenDesignAccount(fourth, { binary }); t.after(() => newer.close());
   assert.equal((await newer.summary()).state, 'signed-in');
   assert.equal(await newer.identity(), fourthIdentity);
+  assert.deepEqual(await readAccountJson(newer, snapshotFile), { ...originalSnapshot, identity: fourthIdentity });
 }));
 
 test('a workspace whose account directory is the shared one under another spelling keeps its sign-in', t => fixture(async store => {
@@ -1350,10 +1801,14 @@ test('a failed legacy migration keeps the workspace sign-in and leaves no shared
   const createLegacy = async (name: string) => {
     const directory = path.join(store.directory, name);
     sharedAccount(t, path.join(directory, 'account'));
-    const account = new OpenDesignAccount(directory, { binary }); await signIn(account); const identity = await account.identity(); await account.close();
+    const account = new OpenDesignAccount(directory, { binary });
+    await signInWithCatalog(t, account);
+    const identity = await account.identity();
+    account.close();
     return { directory, identity };
   };
   const first = await createLegacy('failed-first');
+  const originalSnapshot = await readFile(path.join(first.directory, 'account', snapshotFile), 'utf8');
   // Replace models.json with a directory so copying fails after session.json has already been staged.
   const firstModels = path.join(first.directory, 'account', 'models.json');
   await rm(firstModels, { force: true });
@@ -1367,17 +1822,21 @@ test('a failed legacy migration keeps the workspace sign-in and leaves no shared
   // No shared marker or temporary file is left behind, and the workspace still owns its only sign-in.
   await assert.rejects(stat(path.join(shared, 'session.json')), { code: 'ENOENT' });
   await assert.rejects(stat(path.join(shared, 'models.json')), { code: 'ENOENT' });
+  await assert.rejects(stat(path.join(shared, snapshotFile)), { code: 'ENOENT' });
   await assert.rejects(stat(path.join(shared, 'credentials', 'config.json')), { code: 'ENOENT' });
   assert.deepEqual((await readdir(shared)).filter(name => name.endsWith('.tmp')), []);
   assert.deepEqual((await readdir(path.join(shared, 'credentials'))).filter(name => name.endsWith('.tmp')), []);
   assert((await stat(path.join(first.directory, 'account', 'credentials', 'config.json'))).isFile());
   assert((await stat(path.join(first.directory, 'account', 'session.json'))).isFile());
+  assert.equal(await readFile(path.join(first.directory, 'account', snapshotFile), 'utf8'), originalSnapshot);
 
   // Once the transient copy failure is gone, the next start adopts the preserved workspace sign-in cleanly.
   await rm(firstModels, { recursive: true, force: true });
   const recovered = new OpenDesignAccount(first.directory, { binary }); t.after(() => recovered.close());
   assert.equal((await recovered.summary()).state, 'signed-in');
   assert.equal(await recovered.identity(), first.identity);
+  assert.equal(await readFile(path.join(shared, snapshotFile), 'utf8'), originalSnapshot);
+  await assert.rejects(stat(path.join(first.directory, 'account', snapshotFile)), { code: 'ENOENT' });
   assert.equal((await stat(path.join(shared, 'credentials', 'config.json'))).mode & 0o777, 0o600);
   await assert.rejects(stat(path.join(first.directory, 'account', 'credentials', 'config.json')), { code: 'ENOENT' });
 
