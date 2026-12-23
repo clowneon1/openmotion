@@ -75,7 +75,7 @@
     "drizzle-orm": "^0.41.0",
     "fontkit": "2.0.4",
     "gsap": "3.15.0",
-    "hono": "4.13.16",
+    "hono": "4.13.28",
     "hyperframes": "0.9.7",
     "ioredis": "^5.6.1",
     "ismobilejs": "^1.1.1",
@@ -129,7 +129,7 @@
     "react-router": "8.5.2",
     "tailwindcss": "4.3.3",
     "typescript": "5.9.3",
-    "vite": "6.4.5",
+    "vite": "6.4.6",
     "vitest": "4.1.12",
     "zustand": "5.0.11"
   }
