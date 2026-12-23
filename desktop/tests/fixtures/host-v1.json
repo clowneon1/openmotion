@@ -1,0 +1,323 @@
+{
+  "capabilities": [
+    {
+      "name": "window",
+      "version": "1.0.0",
+      "status": "available",
+      "methods": [
+        "getChromeState",
+        "setTheme",
+        "minimize",
+        "toggleMaximize",
+        "close",
+        "openExternal",
+        "rendererReady",
+        "retryStartup",
+        "continueToStudio",
+        "setTaskProgress",
+        "acquireWakeLock",
+        "releaseWakeLock",
+        "notify"
+      ],
+      "events": [
+        "chromeState",
+        "menuAction",
+        "themeChanged",
+        "focus",
+        "visibility",
+        "resizing",
+        "deepLink"
+      ]
+    },
+    {
+      "name": "updater",
+      "version": "1.0.0",
+      "status": "available",
+      "methods": [
+        "getState",
+        "checkForUpdates",
+        "downloadUpdate",
+        "installNow"
+      ],
+      "events": [
+        "state"
+      ]
+    },
+    {
+      "name": "diagnostics",
+      "version": "1.0.0",
+      "status": "available",
+      "methods": [
+        "getAppInfo",
+        "exportBundle",
+        "openLogsFolder"
+      ],
+      "events": []
+    },
+    {
+      "name": "account",
+      "version": "1.0.0",
+      "status": "available",
+      "methods": [
+        "startBrowserLogin",
+        "cancelLogin",
+        "getLoginState",
+        "openBillingPortal",
+        "openInWindowLogin",
+        "refresh",
+        "signOut"
+      ],
+      "events": [
+        "state"
+      ]
+    },
+    {
+      "name": "signedConfig",
+      "version": "1.0.0",
+      "status": "available",
+      "methods": [
+        "getStatus",
+        "refresh"
+      ],
+      "events": [
+        "updated"
+      ]
+    },
+    {
+      "name": "telemetry",
+      "version": "1.0.0",
+      "status": "available",
+      "methods": [
+        "getSummary",
+        "getAnalytics",
+        "acknowledgeAnalytics",
+        "recordEvent",
+        "setEnabled",
+        "reset"
+      ],
+      "events": []
+    },
+    {
+      "name": "preferences",
+      "version": "1.0.0",
+      "status": "available",
+      "methods": [
+        "getAll",
+        "set",
+        "reset",
+        "pickDownloadDir",
+        "relaunch"
+      ],
+      "events": [
+        "changed"
+      ]
+    },
+    {
+      "name": "atom.detect",
+      "version": "1.0.0",
+      "status": "available",
+      "methods": [
+        "scan",
+        "detect"
+      ],
+      "events": []
+    },
+    {
+      "name": "atom.exec",
+      "version": "1.0.0",
+      "status": "available",
+      "methods": [
+        "run",
+        "preview"
+      ],
+      "events": []
+    },
+    {
+      "name": "atom.installComponent",
+      "version": "1.0.0",
+      "status": "available",
+      "methods": [
+        "install",
+        "preview",
+        "status",
+        "uninstall"
+      ],
+      "events": []
+    },
+    {
+      "name": "atom.credential",
+      "version": "1.0.0",
+      "status": "available",
+      "methods": [
+        "start",
+        "poll",
+        "status",
+        "inject",
+        "revoke",
+        "retryPendingRevokes"
+      ],
+      "events": []
+    },
+    {
+      "name": "atom.config",
+      "version": "1.0.0",
+      "status": "available",
+      "methods": [
+        "read",
+        "write",
+        "previewWrite",
+        "restoreBackup"
+      ],
+      "events": []
+    }
+  ],
+  "events": [
+    {
+      "capability": "window",
+      "event": "chromeState",
+      "payload": {
+        "platform": "linux",
+        "titleBarStyle": "custom",
+        "insetLeft": 0,
+        "insetRight": 0,
+        "titleBarHeight": 46,
+        "safeTop": 46,
+        "zoomFactor": 1,
+        "customWindowControls": true,
+        "fullscreen": false,
+        "maximized": false
+      }
+    },
+    {
+      "capability": "window",
+      "event": "menuAction",
+      "payload": "open-settings"
+    },
+    {
+      "capability": "window",
+      "event": "themeChanged",
+      "payload": {
+        "theme": "dark",
+        "source": "system"
+      }
+    },
+    {
+      "capability": "window",
+      "event": "focus",
+      "payload": {
+        "focused": true
+      }
+    },
+    {
+      "capability": "window",
+      "event": "visibility",
+      "payload": {
+        "visible": false
+      }
+    },
+    {
+      "capability": "window",
+      "event": "resizing",
+      "payload": {
+        "active": true
+      }
+    },
+    {
+      "capability": "window",
+      "event": "deepLink",
+      "payload": {
+        "ok": true,
+        "scheme": "openmotion",
+        "action": "open",
+        "params": {},
+        "normalizedUrl": "openmotion://open",
+        "receivedAt": "2025-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "capability": "updater",
+      "event": "state",
+      "payload": {
+        "status": "idle",
+        "currentVersion": "0.2.1"
+      }
+    },
+    {
+      "capability": "account",
+      "event": "state",
+      "payload": {
+        "status": "idle"
+      }
+    },
+    {
+      "capability": "signedConfig",
+      "event": "updated",
+      "payload": {
+        "source": "bundled-default",
+        "channel": "stable",
+        "formatVersion": 1,
+        "activeSequence": null,
+        "highestAcceptedSequence": 0,
+        "certificateKeyId": null,
+        "certificateNotBefore": null,
+        "certificateNotAfter": null,
+        "certificateExpired": false,
+        "issuedAt": null,
+        "revokedKeyIds": [],
+        "lastCheckedAt": null,
+        "lastUpdatedAt": null,
+        "lastError": null,
+        "stateFilePath": "/fixture/config/state.json",
+        "minShellVersion": null,
+        "featureMinShellVersions": {
+          "mcp_connect": "0.1.0"
+        }
+      }
+    },
+    {
+      "capability": "preferences",
+      "event": "changed",
+      "payload": {
+        "values": {
+          "confirmBeforeQuit": true,
+          "openAtLogin": false,
+          "autoCheckUpdates": true,
+          "hardwareAcceleration": true,
+          "locale": null,
+          "lastDownloadDir": null
+        },
+        "descriptors": [
+          {
+            "key": "confirmBeforeQuit",
+            "supported": true
+          },
+          {
+            "key": "openAtLogin",
+            "supported": false,
+            "reason": "Launch at login is only supported on macOS and Windows."
+          },
+          {
+            "key": "autoCheckUpdates",
+            "supported": true
+          },
+          {
+            "key": "hardwareAcceleration",
+            "supported": true,
+            "requiresRestart": true
+          },
+          {
+            "key": "locale",
+            "supported": true
+          },
+          {
+            "key": "lastDownloadDir",
+            "supported": true,
+            "picker": true
+          }
+        ],
+        "platform": "linux",
+        "pendingRestartKeys": []
+      }
+    }
+  ]
+}

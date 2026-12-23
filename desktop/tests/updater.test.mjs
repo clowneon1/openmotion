@@ -1488,3 +1488,27 @@ test('publishDesktopGithubRelease handles create, idempotent update, commit mism
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a rejected quit hook blocks installation and permits a later retry', async () => {
+  const mock = createFakeAutoUpdater({
+    async checkForUpdates() {
+      mock.updater.emit('update-available', { version: '0.3.0' });
+      mock.updater.emit('update-downloaded', { version: '0.3.0' });
+    },
+  });
+  const controller = new DesktopUpdaterController({
+    currentVersion: '0.2.1',
+    isPackaged: true,
+    channel: 'stable',
+    loadAutoUpdater: async () => mock.updater,
+  });
+  assert.equal((await controller.checkForUpdates()).status, 'downloaded');
+  const result = await controller.installUpdateNow(async () => {
+    throw new Error('Quit cancelled');
+  });
+  assert.deepEqual(result, { ok: false, error: 'Quit cancelled' });
+  assert.equal(mock.getQuitAndInstallArgs(), null);
+  assert.equal(controller.getState().status, 'downloaded');
+  assert.deepEqual(await controller.installUpdateNow(async () => {}), { ok: true });
+  assert.deepEqual(mock.getQuitAndInstallArgs(), { isSilent: false, isForceRunAfter: true });
+});

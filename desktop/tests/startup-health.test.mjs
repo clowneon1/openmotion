@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { runInNewContext } from 'node:vm';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
@@ -164,4 +165,21 @@ test('only a refused connection to the currently selected local test/dev Studio 
   assert.equal(studioLoadReportLevel('offline'), 'warning');
   assert.equal(studioLoadReportLevel('studio_unreachable'), 'error');
   assert.equal(studioLoadReportLevel('not_checked'), 'error');
+});
+
+test('retry script renders the incident from navigation and clears stale details', () => {
+  const html = readFileSync(path.join(desktopRoot, 'src', 'retry.html'), 'utf8');
+  const detail = { hidden: true };
+  const window = {
+    location: { search: '?locale=en&code=NET_-102&incident=ABCD-EFGH&detail=Connection%20refused' },
+    addEventListener() {},
+  };
+  const document = { getElementById: id => id === 'retry-detail' ? detail : null };
+  const [, script] = html.match(/<script>([\s\S]*?)<\/script>/);
+  runInNewContext(script, { window, document, URLSearchParams });
+  assert.equal(detail.hidden, false);
+  assert.equal(detail.textContent, 'Error: NET_-102 — Ref: ABCD-EFGH — Connection refused');
+  window.__setDesktopRetryError({});
+  assert.equal(detail.textContent, '');
+  assert.equal(detail.hidden, true);
 });

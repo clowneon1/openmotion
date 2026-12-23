@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
@@ -707,4 +708,37 @@ test('the shell only emits events that the capability declares', () => {
   assert.ok(emitted.length >= 10, 'expected to find the shell emit sites');
   const undeclared = emitted.filter(item => !declared.get(item.capability)?.has(item.event));
   assert.deepEqual(undeclared, []);
+});
+
+test('desktop registration routes both atom.detect spellings to scan', async t => {
+  // Replace the native import only, and never probe the developer's machine.
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier !== 'electron') return next(specifier, context);
+      return { shortCircuit: true, url: 'data:text/javascript,export const app={},dialog={},nativeTheme={}' };
+    },
+  });
+  t.after(() => hooks.deregister());
+  const { registerDesktopCapabilities } = await import('../src/main-capabilities.ts');
+  const registry = new CapabilityRegistry();
+  const calls = [];
+  registerDesktopCapabilities({
+    registry,
+    atomsRuntime: {
+      capabilities: {
+        'atom.detect': {
+          descriptor: { name: 'atom.detect', version: '1.0.0', status: 'available', methods: ['scan'] },
+          invoke(method, params) {
+            calls.push({ method, params });
+            return hostOk({ agents: [] });
+          },
+        },
+      },
+    },
+  });
+  const params = { serverName: 'fixture' };
+  for (const method of ['scan', 'detect']) {
+    assert.deepEqual(await registry.invoke('atom.detect', method, params), hostOk({ agents: [] }));
+  }
+  assert.deepEqual(calls, [{ method: 'scan', params }, { method: 'scan', params }]);
 });

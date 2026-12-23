@@ -16,6 +16,7 @@
     "icons": "node scripts/build-icons.mjs",
     "build": "node scripts/build.mjs",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
+    "test:smoke": "node scripts/smoke-packaged.mjs",
     "dev": "electron .",
     "pack:dir": "npm run build && electron-builder --dir --publish never",
     "pack:mac:arm64": "npm run build && electron-builder --mac --arm64 --publish never",
