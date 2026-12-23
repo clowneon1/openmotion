@@ -171,6 +171,42 @@
       "events": []
     }
   ],
+  "queries": {
+    "account": {
+      "getLoginState": {
+        "status": "idle"
+      }
+    },
+    "updater": {
+      "getState": {
+        "status": "idle",
+        "currentVersion": "0.2.1"
+      }
+    },
+    "signedConfig": {
+      "getStatus": {
+        "source": "bundled-default",
+        "channel": "stable",
+        "formatVersion": 1,
+        "activeSequence": null,
+        "highestAcceptedSequence": 0,
+        "certificateKeyId": null,
+        "certificateNotBefore": null,
+        "certificateNotAfter": null,
+        "certificateExpired": false,
+        "issuedAt": null,
+        "revokedKeyIds": [],
+        "lastCheckedAt": null,
+        "lastUpdatedAt": null,
+        "lastError": null,
+        "stateFilePath": "/fixture/config/state.json",
+        "minShellVersion": null,
+        "featureMinShellVersions": {
+          "mcp_connect": "0.1.0"
+        }
+      }
+    }
+  },
   "events": [
     {
       "capability": "window",
@@ -238,34 +274,36 @@
       "capability": "updater",
       "event": "state",
       "payload": {
-        "status": "idle",
-        "currentVersion": "0.2.1"
+        "status": "checking",
+        "currentVersion": "0.2.1",
+        "checkedAt": "2025-01-01T00:00:00.000Z"
       }
     },
     {
       "capability": "account",
       "event": "state",
       "payload": {
-        "status": "idle"
+        "status": "canceled",
+        "completedAt": "2025-01-01T00:00:00.000Z"
       }
     },
     {
       "capability": "signedConfig",
       "event": "updated",
       "payload": {
-        "source": "bundled-default",
+        "source": "verified",
         "channel": "stable",
         "formatVersion": 1,
-        "activeSequence": null,
-        "highestAcceptedSequence": 0,
-        "certificateKeyId": null,
-        "certificateNotBefore": null,
-        "certificateNotAfter": null,
+        "activeSequence": 1,
+        "highestAcceptedSequence": 1,
+        "certificateKeyId": "fixture-daily",
+        "certificateNotBefore": "2024-12-31T23:00:00.000Z",
+        "certificateNotAfter": "2025-01-02T00:00:00.000Z",
         "certificateExpired": false,
-        "issuedAt": null,
+        "issuedAt": "2025-01-01T00:00:00.000Z",
         "revokedKeyIds": [],
-        "lastCheckedAt": null,
-        "lastUpdatedAt": null,
+        "lastCheckedAt": "2025-01-01T00:00:00.000Z",
+        "lastUpdatedAt": "2025-01-01T00:00:00.000Z",
         "lastError": null,
         "stateFilePath": "/fixture/config/state.json",
         "minShellVersion": null,

@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
-import { app, dialog, handlers, main, powerSaveBlocker, renderer } from './electron.mjs';
+import { app, dialog, handlers, main, Menu, nativeTheme, powerSaveBlocker, renderer } from './electron.mjs';
 
 const root = app.getAppPath();
 const readJson = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -85,10 +85,10 @@ const sampleFor = (capability, event) => baseline.events.find(
   sample => sample.capability === capability && sample.event === event,
 ).payload;
 assert.deepEqual(await host.invoke('account', 'getLoginState'), {
-  ok: true, data: sampleFor('account', 'state'),
+  ok: true, data: baseline.queries.account.getLoginState,
 });
 assert.deepEqual(await host.invoke('updater', 'getState'), {
-  ok: true, data: { ...sampleFor('updater', 'state'), currentVersion: app.getVersion() },
+  ok: true, data: { ...baseline.queries.updater.getState, currentVersion: app.getVersion() },
 });
 main.minimize = () => { throw new Error('Synthetic native failure'); };
 for (const [capability, method, params, code] of [
@@ -108,6 +108,7 @@ assert.deepEqual(baseline.events.map(({ capability, event }) => [capability, eve
 for (const sample of baseline.events) {
   const received = [];
   const stop = host.subscribe(sample.capability, sample.event, payload => received.push(payload));
+  assert.deepEqual(received, []);
   for (const message of [null, ...baseline.events]) renderer.emit(channel, {}, message);
   stop();
   renderer.emit(channel, {}, sample);
@@ -116,11 +117,33 @@ for (const sample of baseline.events) {
 }
 
 // Exercise both native window events and a renderer-initiated change end to end.
-const focus = [];
-const stopFocus = host.subscribe('window', 'focus', payload => focus.push(payload));
-main.emit('focus');
-stopFocus();
-assert.deepEqual(focus, [sampleFor('window', 'focus')]);
+function captureWindowEvent(name, trigger) {
+  const seen = [];
+  const unsubscribe = host.subscribe('window', name, payload => seen.push(payload));
+  trigger();
+  unsubscribe();
+  assert.equal(seen.length, 1, name);
+  return seen[0];
+}
+assert.deepEqual(captureWindowEvent('focus', () => main.emit('focus')), sampleFor('window', 'focus'));
+assert.deepEqual(captureWindowEvent('resizing', () => {
+  main.emit('resize');
+  main.emit('resize');
+}), sampleFor('window', 'resizing'));
+main.emit('resized');
+assert.deepEqual(captureWindowEvent('themeChanged', () => {
+  nativeTheme.shouldUseDarkColors = true;
+  nativeTheme.emit('updated');
+  nativeTheme.emit('updated');
+}), sampleFor('window', 'themeChanged'));
+const chrome = captureWindowEvent('chromeState', () => main.emit('leave-full-screen'));
+assert.deepEqual(chrome, (await host.invoke('window', 'getChromeState')).data);
+if (process.platform === 'linux') assert.deepEqual(chrome, sampleFor('window', 'chromeState'));
+const link = captureWindowEvent('deepLink', () => {
+  app.emit('open-url', { preventDefault() {} }, 'openmotion://open');
+});
+assert.equal(new Date(link.receivedAt).toISOString(), link.receivedAt);
+assert.deepEqual(link, { ...sampleFor('window', 'deepLink'), receivedAt: link.receivedAt });
 
 const changes = [];
 const stopChanges = host.subscribe('preferences', 'changed', payload => changes.push(payload));
@@ -134,7 +157,7 @@ if (process.platform === 'linux') assert.deepEqual(changes, [sampleFor('preferen
 const received = [];
 const stop = host.subscribe('window', 'visibility', payload => received.push(payload));
 main.emit('hide');
-assert.deepEqual(received, [{ visible: false }]);
+assert.deepEqual(received, [sampleFor('window', 'visibility')]);
 async function expectDenial(code) {
   await assert.rejects(host.info());
   await assert.rejects(host.capabilities());
@@ -177,6 +200,17 @@ assert.equal(prevented, true);
 assert.equal(readJson(sessionFile).active, true);
 assert.equal(powerSaveBlocker.active.size, 1);
 assert.equal(main.progress, 0.5);
+// Settings is queued until the renderer announces readiness.
+const menuActions = [];
+const stopMenu = host.subscribe('window', 'menuAction', action => menuActions.push(action));
+const settings = Menu.template.flatMap(item => item.submenu ?? [])
+  .find(item => item.accelerator === 'CmdOrCtrl+,');
+settings.click();
+assert.deepEqual(menuActions, []);
+assert.equal((await host.invoke('window', 'rendererReady')).ok, true);
+stopMenu();
+assert.deepEqual(menuActions, [sampleFor('window', 'menuAction')]);
+
 main.isVisible = () => false;
 app.emit('before-quit', {});
 app.emit('will-quit');

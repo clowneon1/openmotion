@@ -31,7 +31,10 @@ export const renderer = new EventEmitter();
 export const nativeTheme = new EventEmitter();
 export const net = { fetch: offline };
 export const session = { defaultSession: Object.assign(new EventEmitter(), { fetch: offline, preconnect: noop }) };
-export const Menu = { buildFromTemplate: noop, setApplicationMenu: noop };
+export const Menu = {
+  buildFromTemplate: template => template,
+  setApplicationMenu(template) { this.template = template; },
+};
 export const screen = { getAllDisplays: () => [] };
 export const safeStorage = { isEncryptionAvailable: () => false };
 export const clipboard = {}, crashReporter = {}, dialog = {}, shell = {}, Notification = {};
@@ -57,6 +60,7 @@ export class BrowserWindow extends EventEmitter {
       isDestroyed: () => false,
       isLoadingMainFrame: () => false,
       setWindowOpenHandler: noop,
+      executeJavaScript: async () => {},
       send: (channel, message) => renderer.emit(channel, {}, message),
     });
   }
@@ -77,6 +81,7 @@ export class WebContentsView {
   setBounds = noop;
   webContents = Object.assign(new EventEmitter(), {
     loadFile: async () => {},
+    executeJavaScript: async () => {},
     isDestroyed: () => false,
     close: noop,
   });
