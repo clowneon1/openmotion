@@ -33,6 +33,8 @@ import {
 import type { Database } from '../../src/db/client.ts';
 import { parseConfig } from '../../src/infra/config.ts';
 import { createLogger, redactString, redactValue } from '../../src/infra/logger.ts';
+import { appendTextRevisions } from '../../src/services/project-text-edits.ts';
+import { DrizzleQueryError } from 'drizzle-orm/errors';
 import {
   QUEUE_DEFAULT_JOB_OPTIONS,
   buildPreviewProxyJobId,
@@ -860,5 +862,46 @@ describe('Optional Live Infra Smoke (RUN_LIVE_CLOUD_SMOKE=1)', { skip: process.e
       await bus.close();
       await dbHandle.close();
     }
+  });
+});
+
+describe('Failed parameterized write log redaction', () => {
+  it('logs a failed text-revision insert without patch content, path or SQL text', async () => {
+    // node-postgres driver error: detail echoes the bound row content.
+    class DatabaseError extends Error {}
+    const PATCH_SECRET = 'PRIVATE-PATCH-CONTENT-7f3a';
+    const PATH_SECRET = 'private/clients/acme-merger.md';
+    const driver = Object.assign(new DatabaseError(`connection terminated; DETAIL: ${PATCH_SECRET}`), { code: '08006' });
+    const failure = new DrizzleQueryError(
+      'insert into "project_text_revisions" ("path", "record") values ($1, $2)',
+      [PATH_SECRET, PATCH_SECRET],
+      driver,
+    );
+    const tx = { insert: () => ({ values: async () => { throw failure; } }) };
+    const revision = {
+      path: PATH_SECRET, parentScope: 'patch', parentId: 'a'.repeat(64), sizeBytes: 10, mimeType: 'text/markdown',
+      depth: 1, chainPatchBytes: 0, checkpointDue: false, patch: [[0, 0, PATCH_SECRET]],
+    };
+
+    let caught: unknown;
+    try {
+      await appendTextRevisions(tx as never, 'workspace-1', 'project-1', [revision as never]);
+    } catch (error) {
+      caught = error;
+    }
+    assert.ok(caught instanceof DrizzleQueryError, 'the write must fail with the wrapped Drizzle error');
+
+    const lines: string[] = [];
+    const log = createLogger({ level: 'debug', sink: (_level, line) => lines.push(line) });
+    // Same call shape as the API error handler.
+    log.error('Unhandled API error', { error: caught });
+    assert.equal(lines.length, 1);
+    const line = lines[0];
+    for (const forbidden of [PATCH_SECRET, PATH_SECRET, 'project_text_revisions', 'insert into', 'Failed query', 'params:', 'stack', 'connection terminated']) {
+      assert.equal(line.includes(forbidden), false, `serialized log must not contain ${forbidden}`);
+    }
+    assert.deepEqual(JSON.parse(line).error, {
+      name: 'DatabaseQueryError', causeName: 'DatabaseError', causeCode: '08006', message: 'Database query failed',
+    });
   });
 });
