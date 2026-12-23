@@ -3,6 +3,7 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { ExportExpectation } from '../../shared/export-spec.ts';
 import { hasMinRole, hasScope, type AuthContext, type PatScope } from '../contracts/auth.ts';
 import { CloudError, isCloudError } from '../contracts/errors.ts';
+import { safeErrorMessage } from '../infra/db-error.ts';
 import type { JobProgressEvent } from '../contracts/events.ts';
 import type { ExportFormat, ExportJobRecord, ExportService } from '../services/export-service.ts';
 
@@ -109,7 +110,7 @@ export function createExportRoutes(deps: ExportRoutesDeps): Hono {
     return c.json(
       {
         code: 'INTERNAL_ERROR',
-        error: error instanceof Error ? error.message : 'Unexpected export error',
+        error: safeErrorMessage(error, 'Unexpected export error'),
       },
       500,
     );

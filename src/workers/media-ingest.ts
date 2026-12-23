@@ -59,6 +59,7 @@ import {
 } from '../db/schema/project-files.ts';
 import { projects } from '../db/schema/projects.ts';
 import { removeWorkDir } from '../infra/temp-storage.ts';
+import { safeErrorMessage } from '../infra/db-error.ts';
 import type { Logger } from '../infra/logger.ts';
 import {
   buildPreviewProxyJobId,
@@ -1803,7 +1804,7 @@ export async function handleUploadCommitJob(
 
     return promoted;
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Upload commit failed';
+    const message = safeErrorMessage(error, 'Upload commit failed');
     const errorCode = isCloudError(error) ? error.code : 'UPLOAD_COMMIT_FAILED';
     const now = new Date();
     await Promise.allSettled([
@@ -1946,7 +1947,7 @@ export async function handleUrlFetchJob(
       ingestSource: 'mcp_url',
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'URL import failed';
+    const message = safeErrorMessage(error, 'URL import failed');
     const errorCode = isCloudError(error) ? error.code : 'URL_FETCH_FAILED';
     const now = new Date();
     await Promise.allSettled([

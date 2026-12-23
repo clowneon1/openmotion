@@ -39,6 +39,7 @@ import { jobs } from '../db/schema/jobs.ts';
 import { projectFiles, projectVersionFiles } from '../db/schema/project-files.ts';
 import { workRounds } from '../db/schema/projects.ts';
 import { allocatedBytes, recordRenderScratchWouldExceed, removeWorkDir, sampleStorage } from '../infra/temp-storage.ts';
+import { safeErrorMessage } from '../infra/db-error.ts';
 import type { Logger } from '../infra/logger.ts';
 import { cancelChannel, jobChannel, projectChannel, type RedisEventBus } from '../infra/redis.ts';
 import {
@@ -1414,7 +1415,7 @@ export async function processExportRenderJob(
           technicalCheck: 'unknown',
         });
       } else {
-        const errorMessage = error instanceof Error ? error.message : 'Export render failed';
+        const errorMessage = safeErrorMessage(error, 'Export render failed');
         try {
           await deps.db
             .update(jobs)

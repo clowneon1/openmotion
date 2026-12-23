@@ -20,6 +20,7 @@ import { asInsert, asUpdate } from '../db/helpers.ts';
 import { assets, assetVersions, type AssetModality } from '../db/schema/blobs-assets.ts';
 import { jobs } from '../db/schema/jobs.ts';
 import { removeWorkDir } from '../infra/temp-storage.ts';
+import { safeErrorMessage } from '../infra/db-error.ts';
 import type { Logger } from '../infra/logger.ts';
 import { cancelChannel, jobChannel, type RedisEventBus } from '../infra/redis.ts';
 import { thumbnailKey, workspaceBlobKey } from '../infra/storage.ts';
@@ -931,7 +932,7 @@ export async function processMediaGenerateJob<K extends MediaGenerateJobName>(
         const gatewayCode =
           typeof rawCode === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(rawCode) ? rawCode : null;
         const errorCode = isCloudError(error) ? error.code : (gatewayCode ?? 'MEDIA_GENERATE_FAILED');
-        const errorMessage = error instanceof Error ? error.message : 'Media generation failed';
+        const errorMessage = safeErrorMessage(error, 'Media generation failed');
         let finalizedState: 'failed' | 'cancelled' | null = null;
         try {
           const updatedFailed = await deps.db

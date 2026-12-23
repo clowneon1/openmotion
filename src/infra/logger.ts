@@ -1,7 +1,7 @@
 export const LOG_LEVELS = ['debug', 'info', 'warn', 'error'] as const;
 export type LogLevel = (typeof LOG_LEVELS)[number];
 
-import { isDatabaseQueryError, safeDatabaseError } from './db-error.ts';
+import { findDatabaseFailure, safeDatabaseError } from './db-error.ts';
 
 const LEVEL_RANK: Readonly<Record<LogLevel, number>> = {
   debug: 10,
@@ -41,7 +41,8 @@ export function redactValue(value: unknown, depth = 0): unknown {
   if (depth > 8) return '[TRUNCATED]';
   if (typeof value === 'string') return redactString(value);
   if (value === null || value === undefined || typeof value !== 'object') return value;
-  if (isDatabaseQueryError(value)) return safeDatabaseError(value);
+  const databaseFailure = findDatabaseFailure(value);
+  if (databaseFailure) return safeDatabaseError(databaseFailure);
   if (value instanceof Error) {
     const code = (value as unknown as { code?: unknown }).code;
     return {
