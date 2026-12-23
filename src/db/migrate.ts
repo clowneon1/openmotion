@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { isMain } from '../../shared/entry.ts';
 import { createDb, createDbPool } from './client.ts';
+import { isDatabaseQueryError, safeDatabaseError } from '../infra/db-error.ts';
 
 const MIGRATION_LOCK_KEY = 'openmotion:db:migrate';
 const DEFAULT_MIGRATIONS_FOLDER = fileURLToPath(new URL('./migrations', import.meta.url));
@@ -53,7 +54,7 @@ if (isMain(import.meta.url)) {
           ts: new Date().toISOString(),
           level: 'error',
           msg: 'Database migration failed',
-          error: error instanceof Error ? error.message : String(error),
+          error: isDatabaseQueryError(error) ? safeDatabaseError(error) : error instanceof Error ? error.message : String(error),
         }) + '\n',
       );
       process.exitCode = 1;
